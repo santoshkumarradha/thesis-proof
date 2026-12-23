@@ -8,10 +8,10 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /thesis-proof ./cmd/the
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl latexmk biber poppler-utils ghostscript \
-      texlive-latex-extra texlive-fonts-recommended texlive-fonts-extra texlive-science \
+      texlive-latex-extra texlive-plain-generic texlive-fonts-recommended texlive-fonts-extra texlive-science \
       texlive-publishers texlive-bibtex-extra texlive-pictures texlive-xetex texlive-luatex \
       texlive-lang-european texlive-lang-french texlive-lang-german texlive-lang-greek \
-      lmodern cm-super \
+      lmodern cm-super tex-gyre fonts-texgyre texlive-lang-arabic \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man
 # Claude Code, installed system-wide so that any user id can run it.
 RUN curl -fsSL https://claude.ai/install.sh | bash \

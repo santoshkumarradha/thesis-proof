@@ -49,8 +49,8 @@ type Result struct {
 	Priorities []Priority
 	Failures   []string
 	Warnings   []string
-	Ungrounded int
-	Merged     int
+	Ungrounded []*Finding // quote not found in the source
+	Merged     []*Finding // folded into another finding about the same issue
 	Jobs       int
 	Cost       float64
 	Notes      []string // how the PDFs were built
@@ -104,10 +104,57 @@ var (
 	reNegation  = regexp.MustCompile(`(?i)\b(?:not|no|never|none|without|cannot)\b|n't\b`)
 )
 
+// plainText reports whether every byte from a to b is running text, outside commands, maths, code and floats.
+func plainText(inline []bool, a, b int) bool {
+	for i := a; i <= b; i++ {
+		if !inline[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// shrink narrows a fix to the words that differ, so that a citation or formula elsewhere in the quote stays out of it.
+func shrink(f *Finding, src string) {
+	if f.Replacement == "" {
+		return
+	}
+	at := reNonSpace.FindAllStringIndex(src, -1)
+	w := strings.Fields(f.Replacement)
+	word := func(i int) string { return src[at[i][0]:at[i][1]] }
+	p := 0
+	for p < len(at) && p < len(w) && word(p) == w[p] {
+		p++
+	}
+	s := 0
+	for s < len(at)-p && s < len(w)-p && word(len(at)-1-s) == w[len(w)-1-s] {
+		s++
+	}
+	// A pure insertion or deletion keeps one neighbour, so that there is something to replace on both sides.
+	if len(at)-s == p || len(w)-s == p {
+		if p > 0 {
+			p--
+		} else if s > 0 {
+			s--
+		}
+	}
+	if len(at)-s <= p || len(w)-s <= p {
+		return
+	}
+	a, b := f.A+at[p][0], f.A+at[len(at)-1-s][1]
+	f.Quote, f.Replacement = src[at[p][0]:at[len(at)-1-s][1]], strings.Join(w[p:len(w)-s], " ")
+	f.A, f.B = a, b
+}
+
+var reNonSpace = regexp.MustCompile(`\S+`)
+
 // safeFix allows only small wording changes that leave LaTeX, maths, numbers and negation untouched.
 func safeFix(f *Finding, src string) bool {
 	if (f.Pass != "mechanics" && f.Pass != "lint") || f.Replacement == "" || f.Replacement == src || f.Confidence != "high" || !f.Unique {
 		return false
+	}
+	if reNoStrike.MatchString(src + f.Replacement) {
+		return false // the change could not be shown to the author in the marked copy
 	}
 	if strings.Join(reProtected.FindAllString(src, -1), "\x00") != strings.Join(reProtected.FindAllString(f.Replacement, -1), "\x00") {
 		return false
@@ -147,17 +194,23 @@ func (r *reviewer) run(ctx context.Context, stage, name string, p pass, body str
 }
 
 // ground keeps findings whose quote really is in the source and drops exact repeats.
-func (r *reviewer) ground() (kept []*Finding, dropped int) {
+func (r *reviewer) ground() (kept, dropped []*Finding) {
 	seen := map[string]bool{}
 	for _, f := range r.raw {
+		if _, known := r.src.Clean[f.File]; !known {
+			f.File = r.src.resolve(f.File)
+		}
 		a, b, unique, ok := r.src.locate(f.File, f.Quote, f.Line)
 		if !ok || r.src.Preamble[f.File] {
-			dropped++
+			dropped = append(dropped, f)
 			continue
 		}
 		f.A, f.B, f.Unique, f.Line = a, b, unique, lineOf(r.src.Clean[f.File], a)
 		if f.Pass == "mechanics" || f.Pass == "lint" {
-			key := fmt.Sprint(f.File, a, b, f.Replacement, f.Pass == "lint" && f.Replacement == "")
+			key := fmt.Sprint(f.File, a, b, f.Replacement)
+			if f.Replacement == "" {
+				key += f.Problem
+			}
 			if seen[key] {
 				continue
 			}
@@ -192,14 +245,14 @@ func batches(fs []*Finding, n int) [][]*Finding {
 // checkFixes has every small correction confirmed in context by a second reader before it is applied.
 func (r *reviewer) checkFixes(ctx context.Context, n int, fs []*Finding) {
 	var b strings.Builder
-	b.WriteString(`Another proofreader proposed these corrections. For each, compare the sentence before and after.
+	b.WriteString(`Another proofreader proposed these corrections. For each, compare the sentence before and after. The text to be replaced is inside [[ ]].
 Use "confirmed" only if the original is objectively wrong and the replacement fixes it without changing meaning, tone or technical content.
 Use "refuted" if the original was acceptable, or the change is a preference or introduces an error. Otherwise use "uncertain". Return one verdict per id.
 `)
 	for i, f := range fs {
 		t := r.src.Clean[f.File]
 		a, z := max(0, f.A-160), min(len(t), f.B+160)
-		fmt.Fprintf(&b, "\n[%d] context: ...%s...\n    replace: %s\n    with: %s\n    because: %s\n", i, strings.Join(strings.Fields(strings.ToValidUTF8(t[a:z], "")), " "), f.Quote, f.Replacement, f.Problem)
+		fmt.Fprintf(&b, "\n[%d] context: ...%s...\n    replace: %s\n    with: %s\n    because: %s\n", i, strings.Join(strings.Fields(strings.ToValidUTF8(t[a:f.A]+"[["+t[f.A:f.B]+"]]"+t[f.B:z], "")), " "), f.Quote, f.Replacement, f.Problem)
 	}
 	var out struct {
 		Verdicts []struct {
@@ -319,7 +372,9 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		return nil, err
 	}
 	c.cancel = cancel
+	st.mu.Lock()
 	st.spent = c.spent
+	st.mu.Unlock()
 	r := &reviewer{src: src, c: c, st: st, raw: src.lint()}
 	for _, f := range r.raw {
 		st.found(f)
@@ -360,12 +415,21 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 	all, dropped := r.ground()
 	res.Ungrounded = dropped
 	var fixes, claims []*Finding
+	inline := map[string][]bool{}
+	for _, f := range src.Order {
+		inline[f], _ = scan(src.Clean[f])
+	}
 	for _, f := range all {
+		if (f.Pass == "mechanics" || f.Pass == "lint") && src.Text[f.File][f.A:f.B] == src.Clean[f.File][f.A:f.B] {
+			shrink(f, src.Text[f.File][f.A:f.B])
+		}
 		switch {
-		case safeFix(f, src.Text[f.File][f.A:f.B]):
+		case plainText(inline[f.File], f.A, f.B) && safeFix(f, src.Text[f.File][f.A:f.B]):
 			fixes = append(fixes, f)
 		case f.Pass == "lint":
-			f.Verdict = "confirmed" // established by code, not by a model
+			if f.Verdict == "" {
+				f.Verdict = "confirmed" // established by code, not by a model
+			}
 		default:
 			claims = append(claims, f)
 		}
@@ -398,7 +462,7 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 	}
 	for _, f := range all {
 		if merged[f] {
-			res.Merged++
+			res.Merged = append(res.Merged, f)
 		} else if f.Verdict == "refuted" {
 			res.Refuted = append(res.Refuted, f)
 		} else {
@@ -420,6 +484,7 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		return a.A < b.A
 	})
 	fixed := applyFixes(src, res.Findings, isFix)
+	res.dropRepeats()
 	n := 0
 	for _, f := range res.Findings {
 		if !f.Applied {
@@ -427,6 +492,14 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 			f.N = n
 		}
 	}
+	// The corrected copy is settled, so build it while the last model jobs finish.
+	corrected := make(chan build, 1)
+	st.expect(stageBuild, 2)
+	go func() {
+		b := compile(ctx, src, fixed, nil, filepath.Join(tmp, "corrected.pdf"))
+		st.step(stageBuild, b.PDF)
+		corrected <- b
+	}()
 	res.Priorities = r.prioritise(ctx, res.Findings)
 	res.Figures = <-figs
 	if err := context.Cause(ctx); err != nil {
@@ -434,7 +507,42 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 	}
 	res.Failures = c.failures
 	res.Cost, res.Jobs = c.spent()
-	return res, writeOutputs(ctx, src, res, fixed, out, <-base, st)
+	if err := writeOutputs(ctx, src, res, fixed, out, filepath.Join(tmp, "corrected.pdf"), base, corrected, st); err != nil {
+		return nil, err
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, fmt.Errorf("stopped while building the PDFs; the findings are in %s", filepath.Join(out, "report.md"))
+	}
+	return res, nil
+}
+
+var reKey = regexp.MustCompile(`\{([^{}]+)\}`)
+
+// dropRepeats folds away language notes already settled by an applied fix, and free checks
+// that a confirmed reader's note on the same passage already explains by name.
+func (r *Result) dropRepeats() {
+	var keep []*Finding
+	for _, f := range r.Findings {
+		repeat := false
+		for _, g := range r.Findings {
+			if g == f || g.File != f.File || g.A >= f.B || g.B <= f.A {
+				continue
+			}
+			if !f.Applied && g.Applied && (f.Pass == "mechanics" || f.Pass == "lint") {
+				repeat = true
+			}
+			if m := reKey.FindStringSubmatch(f.Quote); f.Pass == "lint" && m != nil && g.Pass != "lint" && g.InText() &&
+				g.A <= f.A && g.B >= f.B && strings.Contains(g.Problem, m[1]) {
+				repeat = true
+			}
+		}
+		if repeat {
+			r.Merged = append(r.Merged, f)
+		} else {
+			keep = append(keep, f)
+		}
+	}
+	r.Findings = keep
 }
 
 // applyFixes marks and applies confirmed corrections; overlapping ones are left to the author.

@@ -40,7 +40,7 @@ func run() error {
 	fl.StringVar(&o.Out, "out", "", "output folder (default: next to the thesis)")
 	fl.StringVar(&o.Fast, "fast-model", "sonnet", "model for section-by-section reading")
 	fl.StringVar(&o.Deep, "deep-model", "opus", "model for whole-thesis reading and checking")
-	fl.IntVar(&o.Concurrency, "concurrency", 10, "section jobs at once; whole-thesis jobs use half as many")
+	fl.IntVar(&o.Concurrency, "concurrency", 10, "jobs at once for each of the two models")
 	fl.IntVar(&o.Figures, "figures", 3, "most figures to suggest; 0 turns this off")
 	fl.Float64Var(&o.MaxUSD, "max-usd", 60, "start no new jobs past this cost")
 	dry := fl.Bool("dry-run", false, "show the plan and the free checks only")
@@ -117,6 +117,13 @@ func run() error {
 	for _, n := range res.Notes {
 		fmt.Println("  " + n)
 	}
-	fmt.Printf("\n  Read this first   %s\n  Corrected LaTeX   %s\n  Full report       %s\n\n", filepath.Join(o.Out, "marked.pdf"), filepath.Join(o.Out, "corrected"), filepath.Join(o.Out, "report.md"))
+	show := o.Out
+	if host := os.Getenv("THESIS_PROOF_SHOW"); host != "" {
+		show = host // the folder's real location when running in Docker
+	}
+	if _, err := os.Stat(filepath.Join(o.Out, "marked.pdf")); err == nil {
+		fmt.Printf("\n  Read this first   %s", filepath.Join(show, "marked.pdf"))
+	}
+	fmt.Printf("\n  Corrected LaTeX   %s\n  Full report       %s\n\n", filepath.Join(show, "corrected"), filepath.Join(show, "report.md"))
 	return nil
 }

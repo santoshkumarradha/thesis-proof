@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Source is the LaTeX project, held in memory. The input folder is only read.
@@ -19,6 +21,9 @@ type Source struct {
 	Preamble map[string]bool   // files pulled in before \begin{document}
 	Bib      map[string]string // citation key -> compact description
 	Warnings []string
+
+	latin1     map[string]bool // files stored in Latin-1; written back the same way
+	unresolved bool            // some \input could not be followed, so "missing" claims are unsafe
 }
 
 var (
@@ -28,12 +33,66 @@ var (
 	reBblKey   = regexp.MustCompile(`\\bibitem\s*(?:\[(?:[^\[\]]|\[[^\]]*\])*\])?\s*\{([^}]+)\}|\\entry\{([^}]+)\}`)
 )
 
-// blankComments replaces % comments with spaces so that byte offsets stay valid.
+var reLiteral = regexp.MustCompile(`^\\(?:begin\{(verbatim\*?|Verbatim|lstlisting|minted|comment)\}|verb\*?([^a-zA-Z*\s])|(?:url|href|path|nolinkurl)\s*\{)`)
+
+var (
+	reIf    = regexp.MustCompile(`\\(if[a-zA-Z@]*|fi)\b`)
+	notAnIf = map[string]bool{"iff": true, "ifthenelse": true, "ifdefined": false}
+)
+
+// matchingFi returns the offset of the \fi that closes a conditional whose body starts at i.
+func matchingFi(s string, i int) int {
+	depth := 1
+	for _, m := range reIf.FindAllStringSubmatchIndex(s[i:], -1) {
+		if name := s[i+m[2] : i+m[3]]; name == "fi" {
+			if depth--; depth == 0 {
+				return i + m[0]
+			}
+		} else if !notAnIf[name] {
+			depth++
+		}
+	}
+	return -1
+}
+
+// blankComments replaces comments and disabled text with spaces so that byte offsets stay valid.
 func blankComments(s string) string {
 	b := []byte(s)
+	blank := func(a, z int) {
+		for ; a < z; a++ {
+			if b[a] != '\n' {
+				b[a] = ' '
+			}
+		}
+	}
 	for i := 0; i < len(b); i++ {
 		switch b[i] {
 		case '\\':
+			// A % inside these is ordinary text, not a comment.
+			if m := reLiteral.FindStringSubmatch(s[i:min(len(s), i+60)]); m != nil {
+				if m[1] != "" {
+					if e := strings.Index(s[i:], `\end{`+m[1]+`}`); e > 0 {
+						if m[1] == "comment" {
+							blank(i+len(m[0]), i+e)
+						}
+						i += e
+					}
+				} else if m[2] != "" {
+					if e := strings.Index(s[i+len(m[0]):], m[2]); e >= 0 {
+						i += len(m[0]) + e
+					}
+				} else if e := closing(s, i+len(m[0])-1); e > 0 {
+					i = e - 1
+				}
+				continue
+			}
+			if strings.HasPrefix(s[i:], `\iffalse`) {
+				if e := matchingFi(s, i+8); e > 0 {
+					blank(i+8, e)
+					i = e
+					continue
+				}
+			}
 			i++
 		case '%':
 			for i < len(b) && b[i] != '\n' {
@@ -55,7 +114,7 @@ func load(root, main string) (*Source, error) {
 	if root, err = filepath.EvalSymlinks(root); err != nil {
 		return nil, err
 	}
-	s := &Source{Root: root, Text: map[string]string{}, Clean: map[string]string{}, Preamble: map[string]bool{}, Bib: map[string]string{}}
+	s := &Source{Root: root, Text: map[string]string{}, Clean: map[string]string{}, Preamble: map[string]bool{}, Bib: map[string]string{}, latin1: map[string]bool{}}
 	var tex, bibs, bbls []string
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -83,7 +142,15 @@ func load(root, main string) (*Source, error) {
 	}
 	read := func(rel string) string {
 		b, _ := os.ReadFile(filepath.Join(root, rel))
-		return strings.ToValidUTF8(string(b), "?")
+		if !utf8.Valid(b) {
+			s.latin1[rel] = true
+			r := make([]rune, len(b))
+			for i, c := range b {
+				r[i] = rune(c)
+			}
+			return string(r)
+		}
+		return string(b)
 	}
 	if main == "" {
 		var mains []string
@@ -92,6 +159,23 @@ func load(root, main string) (*Source, error) {
 			if reDocClass.MatchString(c) && strings.Contains(c, `\begin{document}`) {
 				mains = append(mains, t)
 			}
+		}
+		// A chapter that also compiles on its own is not the main file if another candidate pulls it in.
+		if len(mains) > 1 {
+			var top []string
+			for _, m := range mains {
+				inner := false
+				for _, other := range mains {
+					stem := strings.TrimSuffix(filepath.Base(m), ".tex")
+					for _, x := range reInput.FindAllStringSubmatch(blankComments(read(other)), -1) {
+						inner = inner || (other != m && strings.TrimSuffix(filepath.Base(x[1]+x[3]), ".tex") == stem)
+					}
+				}
+				if !inner {
+					top = append(top, m)
+				}
+			}
+			mains = top
 		}
 		if len(mains) != 1 {
 			return nil, fmt.Errorf("need exactly one main .tex file, found %v; choose one with --main", mains)
@@ -128,8 +212,13 @@ func load(root, main string) (*Source, error) {
 			} else {
 				dir, name = c[m[4]:m[5]], strings.TrimSpace(c[m[6]:m[7]])
 			}
-			if strings.ContainsAny(name, `\#`) {
-				continue // built from a macro; cannot be resolved here
+			if strings.Contains(name+dir, "#") {
+				continue // the body of a macro definition
+			}
+			if strings.Contains(name+dir, `\`) {
+				s.unresolved = true
+				s.Warnings = append(s.Warnings, "NOT REVIEWED: "+rel+" includes a file through a macro ("+name+"), which cannot be followed")
+				continue
 			}
 			cand := []string{filepath.Join(base, dir, name), filepath.Join(filepath.Dir(rel), dir, name)}
 			target := cand[0]
@@ -149,8 +238,15 @@ func load(root, main string) (*Source, error) {
 	for _, b := range bibs {
 		parseBib(read(b), s.Bib)
 	}
+	entries := []string{}
 	for _, b := range bbls {
-		for _, m := range reBblKey.FindAllStringSubmatch(read(b), -1) {
+		entries = append(entries, read(b))
+	}
+	for _, t := range s.Clean {
+		entries = append(entries, t)
+	}
+	for _, t := range entries {
+		for _, m := range reBblKey.FindAllStringSubmatch(t, -1) {
 			k := m[1] + m[2]
 			if _, ok := s.Bib[k]; !ok {
 				s.Bib[k] = "(entry details not available)"
@@ -164,7 +260,12 @@ func load(root, main string) (*Source, error) {
 		}
 	}
 	if len(missed) > 0 {
-		s.Warnings = append(s.Warnings, fmt.Sprintf("%d .tex files are never included, so they were not reviewed", len(missed)))
+		s.Warnings = append(s.Warnings, "Not reviewed, because the main file does not appear to include them: "+clip(strings.Join(missed, ", "), 600))
+	}
+	for _, f := range s.Order {
+		if s.Preamble[f] && s.letters(f) >= 400 {
+			s.Warnings = append(s.Warnings, "NOT REVIEWED: "+f+" contains text but is loaded before \\begin{document}")
+		}
 	}
 	return s, nil
 }
@@ -215,6 +316,32 @@ type chunk struct {
 	text  string
 }
 
+// letters counts letters of running text in a file.
+func (s *Source) letters(file string) (n int) {
+	c := s.Clean[file]
+	inline, _ := scan(c)
+	for i, r := range c {
+		if inline[i] && unicode.IsLetter(r) {
+			n++
+		}
+	}
+	return
+}
+
+func (s *Source) encode(name, text string) []byte {
+	if !s.latin1[name] {
+		return []byte(text)
+	}
+	var b []byte
+	for _, r := range text {
+		if r > 255 {
+			r = '?'
+		}
+		b = append(b, byte(r))
+	}
+	return b
+}
+
 // chunks splits prose files at blank lines. Files without real prose are skipped.
 func (s *Source) chunks(size int) []chunk {
 	var out []chunk
@@ -226,14 +353,7 @@ func (s *Source) chunks(size int) []chunk {
 		if i := strings.Index(c, `\begin{document}`); i >= 0 {
 			c = strings.Repeat("\n", strings.Count(c[:i], "\n")) + c[i:]
 		}
-		inline, _ := scan(c)
-		prose := 0
-		for i := 0; i < len(c); i++ {
-			if inline[i] && c[i] >= 'a' && c[i] <= 'z' {
-				prose++
-			}
-		}
-		if prose < 150 {
+		if s.letters(f) < 60 {
 			continue
 		}
 		var cur strings.Builder
@@ -284,6 +404,9 @@ func (s *Source) document() string {
 // locate finds a quote in the source, tolerating only whitespace differences.
 func (s *Source) locate(file, quote string, line int) (a, b int, unique, ok bool) {
 	words := strings.Fields(quote)
+	if _, known := s.Clean[file]; !known {
+		file = s.resolve(file)
+	}
 	text, exists := s.Clean[file]
 	if !exists || len(words) == 0 {
 		return
@@ -295,27 +418,58 @@ func (s *Source) locate(file, quote string, line int) (a, b int, unique, ok bool
 	if err != nil {
 		return
 	}
-	hits := re.FindAllStringIndex(text, -1)
+	var hits [][]int
+	for _, h := range re.FindAllStringIndex(text, -1) {
+		// Never match part of a word: "a effect" must not hit "data effect".
+		before, _ := utf8.DecodeLastRuneInString(text[:h[0]])
+		first, _ := utf8.DecodeRuneInString(text[h[0]:])
+		last, _ := utf8.DecodeLastRuneInString(text[:h[1]])
+		after, _ := utf8.DecodeRuneInString(text[h[1]:])
+		if (wordy(before) && wordy(first)) || (wordy(last) && wordy(after)) {
+			continue
+		}
+		hits = append(hits, h)
+	}
 	if len(hits) == 0 {
 		return
 	}
+	near := 0
 	best, dist := hits[0], 1<<30
 	for _, h := range hits {
 		d := lineOf(text, h[0]) - line
 		if d < 0 {
 			d = -d
 		}
+		if d <= 1 {
+			near++
+		}
 		if d < dist {
 			best, dist = h, d
 		}
 	}
-	return best[0], best[1], len(hits) == 1 || dist <= 2, true
+	return best[0], best[1], len(hits) == 1 || near == 1, true
+}
+
+func wordy(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+
+// resolve maps a slightly wrong path to the one reviewed file it can only mean.
+func (s *Source) resolve(file string) string {
+	found := ""
+	for _, f := range s.Order {
+		if strings.TrimSuffix(filepath.Base(f), ".tex") == strings.TrimSuffix(filepath.Base(file), ".tex") {
+			if found != "" {
+				return file
+			}
+			found = f
+		}
+	}
+	return found
 }
 
 var (
 	reLabel  = regexp.MustCompile(`\\label\s*\{([^}]+)\}|\blabel\s*=\s*\{?([\w:.\-]+)`)
 	reRef    = regexp.MustCompile(`\\(?:eq|auto|page|name|c|C|v|sub)?ref\*?\s*\{([^}]+)\}`)
-	reCite   = regexp.MustCompile(`\\[a-zA-Z]*cite[a-zA-Z]*\*?\s*(?:\[[^\]]*\]\s*)*\{([^}]+)\}`)
+	reCite   = regexp.MustCompile(`\\(?:[cC]ite(?:p|t|alp|alt|author|year|yearpar|num|title)?|[pP]arencite|[tT]extcite|[aA]utocite|[fF]ootcite(?:text)?|[sS]martcite|supercite|fullcite)\*?\s*(?:\[[^\]]*\]\s*)*\{([^}]+)\}`)
 	reDraft  = regexp.MustCompile(`\b(?:TODO|FIXME|XXX|TBD)\b|\?\?`)
 	reWord   = regexp.MustCompile(`[A-Za-z]+`)
 	reFigTab = regexp.MustCompile(`^(?:fig|tab)`)
@@ -345,7 +499,7 @@ func (s *Source) lint() []*Finding {
 				k = c[m[4]:m[5]]
 			}
 			if explicit && labels[k] {
-				if _, dup := first[k]; dup {
+				if d, dup := first[k]; dup && !(d.file == f && strings.Contains(c[d.b:m[0]], `\else`)) {
 					add(f, m[0], m[1], "Label defined twice", "The label "+k+" is defined more than once, so references to it may point to the wrong place.", "Rename one of the labels.", "", "must")
 				}
 			}
@@ -363,8 +517,12 @@ func (s *Source) lint() []*Finding {
 		}
 		c := s.Clean[f]
 		inline, _ := scan(c)
+		body := max(0, strings.Index(c, `\begin{document}`))
 		each := func(re *regexp.Regexp, fn func(a, b int, key string)) {
 			for _, m := range re.FindAllStringSubmatchIndex(c, -1) {
+				if m[0] < body {
+					continue
+				}
 				for _, k := range strings.Split(c[m[2]:m[3]], ",") {
 					if k = strings.TrimSpace(k); k != "" && !strings.ContainsAny(k, `#\*`) {
 						fn(m[0], m[1], k)
@@ -375,7 +533,10 @@ func (s *Source) lint() []*Finding {
 		each(reRef, func(a, b int, k string) {
 			used[k] = true
 			if !labels[k] {
-				add(f, a, b, "Reference points to nothing", "The label "+k+" is not defined anywhere, so this prints as ??.", "Correct the key or add the label.", "", "must")
+				add(f, a, b, "Reference points to nothing", "The label "+k+" is not defined in any reviewed file, so this prints as ??.", "Correct the key or add the label.", "", "must")
+				if s.unresolved {
+					out[len(out)-1].Verdict, out[len(out)-1].Reason = "uncertain", "The label may be in a file that could not be followed."
+				}
 			}
 		})
 		each(reCite, func(a, b int, k string) {
@@ -405,8 +566,20 @@ func (s *Source) lint() []*Finding {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	everything := ""
+	for _, f := range s.Order {
+		everything += s.Clean[f] + "\n"
+	}
 	for _, k := range keys {
 		l := first[k]
+		// Any other mention of the key counts as a reference, whatever macro it goes through.
+		if len(regexp.MustCompile(`[{,\[\s]`+regexp.QuoteMeta(k)+`[},\]\s]`).FindAllString(everything, -1)) > 1 {
+			continue
+		}
+		// A subfigure is covered by its parent.
+		if before := s.Clean[l.file][:l.a]; strings.LastIndex(before, `\begin{sub`) > strings.LastIndex(before, `\end{sub`) {
+			continue
+		}
 		if reFigTab.MatchString(k) && !used[k] && !s.Preamble[l.file] {
 			add(l.file, l.a, l.b, "Never referred to in the text", "The figure or table "+k+" is never referenced.", "Refer to it where it is discussed, or remove it.", "", "could")
 		}

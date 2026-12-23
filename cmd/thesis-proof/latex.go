@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,9 +22,29 @@ type build struct {
 var (
 	reTeXErr   = regexp.MustCompile(`(?m)^! .*(?:\n.*){0,3}`)
 	reProgram  = regexp.MustCompile(`(?i)%\s*!TEX\s+(?:TS-)?program\s*=\s*(\w+)`)
-	reUnicode  = regexp.MustCompile(`\\usepackage(?:\[[^\]]*\])?\{[^}]*(?:fontspec|unicode-math|polyglossia)`)
+	reCompiler = regexp.MustCompile(`"compiler"\s*:\s*"(\w+)"`)
+	reUnicode  = regexp.MustCompile(`\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{[^}]*(?:fontspec|unicode-math|polyglossia)`)
 	skipOnCopy = regexp.MustCompile(`\.(?:aux|log|fls|fdb_latexmk|synctex\.gz|blg|toc|lof|lot|out|bcf|run\.xml)$`)
 )
+
+// runTeX runs a LaTeX tool with a time limit. The thesis is untrusted code, so it does not see
+// credentials, and the whole process group is killed on timeout.
+func runTeX(ctx context.Context, limit time.Duration, dir, openin, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "ANTHROPIC_") && !strings.HasPrefix(e, "CLAUDE") {
+			cmd.Env = append(cmd.Env, e)
+		}
+	}
+	cmd.Env = append(cmd.Env, "openin_any="+openin, "openout_any=p", "max_print_line=1000")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	return cmd.CombinedOutput()
+}
 
 func firstError(log string) string { return clip(reTeXErr.FindString(log), 400) }
 
@@ -52,8 +72,17 @@ func copyTree(from, to string) error {
 			return nil // never copy files from outside the folder
 		}
 		st, err := os.Stat(real)
-		if err != nil || !st.Mode().IsRegular() {
+		if err != nil {
 			return err
+		}
+		if st.IsDir() {
+			if up, err := filepath.Rel(real, p); err != nil || filepath.IsLocal(up) {
+				return nil // a link to one of its own parents
+			}
+			return copyTree(real, dst)
+		}
+		if !st.Mode().IsRegular() {
+			return nil
 		}
 		b, err := os.ReadFile(real)
 		if err != nil {
@@ -63,9 +92,9 @@ func copyTree(from, to string) error {
 	})
 }
 
-func overlay(dir string, files map[string]string, extra map[string]string) error {
+func overlay(dir string, src *Source, files, extra map[string]string) error {
 	for n, t := range files {
-		if err := os.WriteFile(filepath.Join(dir, n), []byte(t), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), src.encode(n, t), 0o644); err != nil {
 			return err
 		}
 	}
@@ -93,14 +122,19 @@ func compile(ctx context.Context, src *Source, files, extra map[string]string, d
 	}
 	main := src.Order[0]
 	work := filepath.Join(dir, filepath.Dir(main))
-	if err := overlay(dir, files, nil); err != nil {
+	if err := overlay(dir, src, files, nil); err != nil {
 		return build{Errors: []string{err.Error()}}
 	}
-	if err := overlay(work, nil, extra); err != nil {
+	if err := overlay(work, src, nil, extra); err != nil {
 		return build{Errors: []string{err.Error()}}
 	}
 	engine := "-pdf"
 	prog := ""
+	if b, err := os.ReadFile(filepath.Join(src.Root, "00README.json")); err == nil { // arXiv's build settings
+		if m := reCompiler.FindSubmatch(b); m != nil {
+			prog = strings.ToLower(string(m[1]))
+		}
+	}
 	if m := reProgram.FindStringSubmatch(src.Text[main]); m != nil {
 		prog = strings.ToLower(m[1])
 	}
@@ -110,17 +144,25 @@ func compile(ctx context.Context, src *Source, files, extra map[string]string, d
 			pre += src.Clean[n]
 		}
 	}
-	if prog == "xelatex" {
+	filepath.WalkDir(src.Root, func(p string, d fs.DirEntry, err error) error {
+		if x := filepath.Ext(p); err == nil && d.Type().IsRegular() && (x == ".sty" || x == ".cls") {
+			if b, err := os.ReadFile(p); err == nil {
+				pre += blankComments(string(b))
+			}
+		}
+		return nil
+	})
+	if strings.Contains(prog, "xe") {
 		engine = "-pdfxe"
-	} else if prog == "lualatex" || reUnicode.MatchString(pre) {
+	} else if strings.Contains(prog, "lua") || reUnicode.MatchString(pre) {
 		engine = "-pdflua"
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
 	name := filepath.Base(main)
-	cmd := exec.CommandContext(ctx, "latexmk", "-norc", engine, "-bibtex-cond", "-f", "-interaction=nonstopmode", "-no-shell-escape", name)
-	cmd.Dir, cmd.Env = work, append(os.Environ(), "openout_any=p", "max_print_line=1000")
-	outb, runErr := cmd.CombinedOutput()
+	openin := "p"
+	if filepath.Dir(main) != "." {
+		openin = "r" // a main file in a subfolder may legitimately read ../
+	}
+	outb, runErr := runTeX(ctx, 10*time.Minute, work, openin, "latexmk", "-norc", engine, "-bibtex-cond", "-f", "-interaction=nonstopmode", "-no-shell-escape", name)
 	stem := strings.TrimSuffix(name, filepath.Ext(name))
 	log, err := os.ReadFile(filepath.Join(work, stem+".log"))
 	if err != nil {
@@ -137,12 +179,15 @@ func compile(ctx context.Context, src *Source, files, extra map[string]string, d
 	return b
 }
 
-func writeOutputs(ctx context.Context, src *Source, r *Result, fixed map[string]string, out string, base build, st *Status) error {
-	st.expect(stageBuild, 2)
+func writeOutputs(ctx context.Context, src *Source, r *Result, fixed map[string]string, out, correctedPDF string, baseCh, correctedCh <-chan build, st *Status) error {
 	for _, d := range []string{"corrected", "marked", "figures"} {
 		if err := os.MkdirAll(filepath.Join(out, d), 0o755); err != nil {
 			return err
 		}
+	}
+	// The review is paid for: save it before anything else can go wrong.
+	if err := writeReport(src, r, out); err != nil {
+		return err
 	}
 	extra := map[string]string{}
 	for _, g := range r.Figures {
@@ -151,35 +196,28 @@ func writeOutputs(ctx context.Context, src *Source, r *Result, fixed map[string]
 			return err
 		}
 	}
-	if err := overlay(filepath.Join(out, "figures"), nil, extra); err != nil {
+	if err := overlay(filepath.Join(out, "figures"), src, nil, extra); err != nil {
 		return err
 	}
-	var wg sync.WaitGroup
-	var corrected, marked build
-	var marks map[string]string
 	markNote := ""
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		corrected = compile(ctx, src, fixed, nil, filepath.Join(out, "corrected.pdf"))
-		st.step(stageBuild, corrected.PDF)
-	}()
-	go func() {
-		defer wg.Done()
-		marks = markAll(src, r, true)
-		marked = compile(ctx, src, marks, extra, filepath.Join(out, "marked.pdf"))
-		if !marked.PDF || len(marked.Errors) > len(base.Errors) {
-			why := "no PDF"
-			if len(marked.Errors) > 0 {
-				why = marked.Errors[0]
-			}
-			markNote = "Marks inside the text were switched off because this LaTeX project rejected them (" + clip(strings.Join(strings.Fields(why), " "), 200) + "). Notes still follow each paragraph."
-			marks = markAll(src, r, false)
-			marked = compile(ctx, src, marks, extra, filepath.Join(out, "marked.pdf"))
+	marks := markAll(src, r, true)
+	marked := compile(ctx, src, marks, extra, filepath.Join(out, "marked.pdf"))
+	base, corrected := <-baseCh, <-correctedCh
+	if b, err := os.ReadFile(correctedPDF); err == nil {
+		if err := os.WriteFile(filepath.Join(out, "corrected.pdf"), b, 0o644); err != nil {
+			return err
 		}
-		st.step(stageBuild, marked.PDF)
-	}()
-	wg.Wait()
+	}
+	if !marked.PDF || len(marked.Errors) > len(base.Errors) {
+		why := "no PDF"
+		if len(marked.Errors) > 0 {
+			why = marked.Errors[0]
+		}
+		markNote = "Marks inside the text were switched off because this LaTeX project rejected them (" + clip(strings.Join(strings.Fields(why), " "), 200) + "). Notes still follow each paragraph."
+		marks = markAll(src, r, false)
+		marked = compile(ctx, src, marks, extra, filepath.Join(out, "marked.pdf"))
+	}
+	st.step(stageBuild, marked.PDF)
 	if len(base.Errors) > 0 {
 		r.Notes = append(r.Notes, fmt.Sprintf("Your original already has %d LaTeX errors, the first being: %s", len(base.Errors), clip(strings.Join(strings.Fields(base.Errors[0]), " "), 200)))
 	}
@@ -201,14 +239,19 @@ func writeOutputs(ctx context.Context, src *Source, r *Result, fixed map[string]
 		if err := copyTree(src.Root, filepath.Join(out, x.dir)); err != nil {
 			return err
 		}
-		if err := overlay(filepath.Join(out, x.dir), x.files, nil); err != nil {
+		if err := overlay(filepath.Join(out, x.dir), src, x.files, nil); err != nil {
 			return err
 		}
 	}
-	if err := overlay(filepath.Join(out, "marked", filepath.Dir(src.Order[0])), nil, extra); err != nil {
+	if err := overlay(filepath.Join(out, "marked", filepath.Dir(src.Order[0])), src, nil, extra); err != nil {
 		return err
 	}
-	j, _ := json.MarshalIndent(M{"findings": r.Findings, "rejected": r.Refuted, "figures": r.Figures, "incomplete": r.Failures}, "", "  ")
+	return writeReport(src, r, out)
+}
+
+func writeReport(src *Source, r *Result, out string) error {
+	j, _ := json.MarshalIndent(M{"findings": r.Findings, "rejected": r.Refuted, "merged": r.Merged, "not_in_source": r.Ungrounded,
+		"figures": r.Figures, "incomplete": r.Failures, "warnings": r.Warnings}, "", "  ")
 	if err := os.WriteFile(filepath.Join(out, "findings.json"), j, 0o644); err != nil {
 		return err
 	}
@@ -244,20 +287,37 @@ func report(src *Source, r *Result) string {
 		no = append(no, fmt.Sprintf("%s:%d %s. Rejected: %s", f.File, f.Line, f.Title, f.Reason))
 	}
 	bullets("Raised, then rejected by the second check", no)
+	brief := func(fs []*Finding) (xs []string) {
+		for _, f := range fs {
+			xs = append(xs, fmt.Sprintf("%s:%d %s. %s", f.File, f.Line, f.Title, f.Problem))
+		}
+		return
+	}
+	bullets("Folded into another note about the same issue", brief(r.Merged))
+	bullets("Dropped because the quoted text is not in your thesis", brief(r.Ungrounded))
 	b.WriteString("\n## Not checked\n\n- Whether cited sources exist or support the claims made about them\n- Data, code and proofs beyond what the text itself shows\n- The content of image files\n")
-	fmt.Fprintf(&b, "\n_%d Claude Code jobs, about $%.2f. %d repeated findings merged, %d dropped because their quote was not in the source._\n", r.Jobs, r.Cost, r.Merged, r.Ungrounded)
+	fmt.Fprintf(&b, "\n_%d Claude Code jobs, about $%.2f. %d repeated findings merged, %d dropped because their quote was not in the source._\n", r.Jobs, r.Cost, len(r.Merged), len(r.Ungrounded))
 	return b.String()
 }
 
-func (r *Result) summary() string {
+// counts tallies confirmed findings by severity. Unconfirmed ones are counted as "judge", never as errors.
+func (r *Result) counts() map[string]int {
 	n := map[string]int{}
-	fixed := 0
 	for _, f := range r.Findings {
-		if f.Applied {
-			fixed++
-		} else {
+		switch {
+		case f.Applied:
+			n["fixed"]++
+		case f.Verdict == "confirmed":
 			n[f.Severity]++
+		default:
+			n["judge"]++
 		}
 	}
-	return fmt.Sprintf("%d to fix, %d to consider, %d minor. %d corrections made. %d figures suggested.", n["must"], n["should"], n["could"], fixed, len(r.Figures))
+	return n
+}
+
+func (r *Result) summary() string {
+	n := r.counts()
+	return fmt.Sprintf("%d to fix, %d to consider, %d minor, %d for you to judge. %d corrections made. %d figures suggested.",
+		n["must"], n["should"], n["could"], n["judge"], n["fixed"], len(r.Figures))
 }

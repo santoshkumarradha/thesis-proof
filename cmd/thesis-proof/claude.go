@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 const (
 	envShim = "THESIS_PROOF_CLAUDE"
 	envSys  = "THESIS_PROOF_SYSTEM"
+	envErr  = "THESIS_PROOF_STDERR"
 )
 
 func runShim(claude string) int {
@@ -37,8 +40,13 @@ func runShim(claude string) int {
 	os.Unsetenv(envShim)
 	os.Unsetenv(envSys)
 	c := exec.Command(claude, append(args, os.Args[1:]...)...)
-	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	var errs bytes.Buffer
+	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, io.MultiWriter(os.Stderr, &errs)
 	if err := c.Run(); err != nil {
+		// The SDK ignores stderr once anything was printed, so leave the reason where the parent can read it.
+		if f := os.Getenv(envErr); f != "" {
+			os.WriteFile(f, errs.Bytes(), 0o600)
+		}
 		var x *exec.ExitError
 		if errors.As(err, &x) {
 			return x.ExitCode()
@@ -83,7 +91,7 @@ func newClaude(dir, doc string, o Options) (*Claude, error) {
 		return nil, err
 	}
 	c := &Claude{self: self, bin: bin, dir: dir, fast: o.Fast, deep: o.Deep, maxUSD: o.MaxUSD,
-		fastGate: make(chan struct{}, o.Concurrency), deepGate: make(chan struct{}, max(2, o.Concurrency/2)),
+		fastGate: make(chan struct{}, o.Concurrency), deepGate: make(chan struct{}, max(2, o.Concurrency)),
 		briefFile: filepath.Join(dir, "brief.txt"), thesisFile: filepath.Join(dir, "thesis.txt")}
 	if len(doc) > 100_000 {
 		c.leadWait = 20 * time.Second
@@ -132,13 +140,15 @@ func (c *Claude) ask(ctx context.Context, name, prompt string, whole bool, schem
 	if !over {
 		c.jobs++
 	}
+	id := c.jobs
 	c.mu.Unlock()
 	if over {
 		c.fail(name, fmt.Sprintf("skipped: the $%.0f limit was reached", c.maxUSD))
 		return false
 	}
+	errFile := filepath.Join(c.dir, fmt.Sprintf("stderr-%d.txt", id))
 	r, err := c.app.Harness(ctx, prompt, schema, dest, harness.Options{Model: model, Cwd: c.dir, ProjectDir: c.dir,
-		Tools: []string{"Read(./**)", "Edit(./**)"}, Env: map[string]string{envShim: c.bin, envSys: sys, "CLAUDE_CODE_SIMPLE": ""}})
+		Tools: []string{"Read(./**)", "Edit(./**)"}, Env: map[string]string{envShim: c.bin, envSys: sys, envErr: errFile, "CLAUDE_CODE_SIMPLE": ""}})
 	if ctx.Err() != nil {
 		return false
 	}
@@ -152,11 +162,16 @@ func (c *Claude) ask(ctx context.Context, name, prompt string, whole bool, schem
 	}
 	c.mu.Unlock()
 	if r.IsError || r.Parsed == nil {
-		if reAuth.MatchString(r.Result + r.ErrorMessage) {
+		stderr, _ := os.ReadFile(errFile)
+		if reAuth.MatchString(r.Result + r.ErrorMessage + string(stderr)) {
 			c.cancel(errAuth)
 			return false
 		}
-		c.fail(name, clip(r.ErrorMessage+" "+r.Result, 300))
+		why := strings.TrimSpace(string(stderr))
+		if why == "" && !strings.HasPrefix(r.Result, "{") {
+			why = r.Result
+		}
+		c.fail(name, clip(r.ErrorMessage+" "+why, 300))
 		return false
 	}
 	return true

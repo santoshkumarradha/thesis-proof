@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func at(t string, sub string) int { return strings.Index(t, sub) }
@@ -29,7 +30,7 @@ func TestScanKeepsMarkupOutOfUnsafePlaces(t *testing.T) {
 }
 
 func TestLocateNeedsTheExactQuote(t *testing.T) {
-	x := "We ran five\ntests. We ran five tests."
+	x := "We ran five\ntests.\n\n\nWe ran five tests."
 	s := &Source{Clean: map[string]string{"a": x}}
 	if a, _, unique, ok := s.locate("a", "ran five tests", 1); !ok || a != 3 || !unique {
 		t.Error("should match across a line break, nearest the given line")
@@ -47,7 +48,6 @@ func TestSafeFix(t *testing.T) {
 		{"models localy", "models locally", true},
 		{"does effect accuracy", "does not affect accuracy", false}, // negation
 		{"reduced by 42", "reduced by 24", false},                   // number
-		{"see \\ref{a}", "see \\ref{b} now", true},                  // letters inside braces: see next test
 		{"see \\ref{a}", "see a", false},                            // command removed
 		{"$x$ are", "$y$ are", false},                               // maths
 		{"a b c d e f", "u v w x y z", false},                       // rewrite, not a fix
@@ -90,6 +90,134 @@ func TestAuthorInputIsNeverChangedAndFixesLand(t *testing.T) {
 	}
 	if !strings.Contains(src.Text[rep.File], "The the remainder") {
 		t.Error("the source text changed")
+	}
+}
+
+func TestQuotesNeverMatchPartOfAWord(t *testing.T) {
+	s := &Source{Order: []string{"a"}, Clean: map[string]string{"a": "The data effect. It had a effect, to me and to you."}}
+	if a, _, _, ok := s.locate("a", "a effect", 1); !ok || s.Clean["a"][:a] != "The data effect. It had " {
+		t.Error("matched inside a word")
+	}
+	if _, _, unique, _ := s.locate("a", "to", 1); unique {
+		t.Error("two hits on one line are not unique")
+	}
+}
+
+func TestOnlyRunningTextIsFixed(t *testing.T) {
+	x := "See \\label{sec:experiements} the experiements. \\begin{equation} experiements \\end{equation}"
+	inline, _ := scan(x)
+	var ok []bool
+	for i := 0; ; {
+		j := strings.Index(x[i:], "experiements")
+		if j < 0 {
+			break
+		}
+		ok = append(ok, plainText(inline, i+j, i+j+12))
+		i += j + 12
+	}
+	if len(ok) != 3 || ok[0] || !ok[1] || ok[2] {
+		t.Errorf("got %v, want only the middle one", ok)
+	}
+}
+
+func TestLoadAwkwardProjects(t *testing.T) {
+	dir := t.TempDir()
+	write := func(n, s string) { os.WriteFile(filepath.Join(dir, n), []byte(s), 0o644) }
+	write("main.tex", "\\documentclass{article}\n\\setcitestyle{authoryear,round}\n\\input{abs}\n\\begin{document}\n\\input{gr}\\input{la}\n"+
+		"See \\url{a.org/x%20y} for more. % gone\n\\cite{here,gone1,gone2}\n\\begin{thebibliography}{1}\\bibitem{here} X\\end{thebibliography}\n\\end{document}")
+	write("abs.tex", strings.Repeat("This abstract holds real sentences. ", 30))
+	write("gr.tex", strings.Repeat("Αυτή είναι μια πρόταση. ", 10))
+	write("la.tex", "Un caf\xe9 noir. "+strings.Repeat("Encore du texte. ", 10))
+	write("refs.bib", "@book{other, title={T}}")
+	s, err := load(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := s.Clean["main.tex"]; !strings.Contains(c, "x%20y} for more.") || strings.Contains(c, "gone\n") {
+		t.Error("comment handling is wrong around \\url")
+	}
+	var got []string
+	for _, f := range s.lint() {
+		got = append(got, f.Problem)
+	}
+	if all := strings.Join(got, "|"); len(got) != 2 || !strings.Contains(all, "gone1") || !strings.Contains(all, "gone2") {
+		t.Errorf("lint: %v", got)
+	}
+	files := map[string]bool{}
+	for _, c := range s.chunks(12000) {
+		files[c.file] = true
+	}
+	if !files["gr.tex"] || !files["la.tex"] {
+		t.Errorf("not every language is read: %v", files)
+	}
+	if !strings.Contains(strings.Join(s.Warnings, "|"), "NOT REVIEWED: abs.tex") {
+		t.Errorf("skipped text must be admitted: %v", s.Warnings)
+	}
+	if !strings.Contains(s.Text["la.tex"], "café") || !strings.Contains(string(s.encode("la.tex", s.Text["la.tex"])), "caf\xe9") {
+		t.Error("Latin-1 must survive the round trip")
+	}
+}
+
+func TestShrinkKeepsCitationsOutOfAFix(t *testing.T) {
+	for _, c := range [][4]string{
+		{`We train localy \cite{a}`, `We train locally \cite{a}`, "localy", "locally"},
+		{"The the remainder", "The remainder", "The the", "The"},
+		{"it is result", "it is a result", "is", "is a"},
+	} {
+		f := &Finding{Replacement: c[1], A: 0, B: len(c[0])}
+		shrink(f, c[0])
+		if f.Quote != c[2] || f.Replacement != c[3] || c[0][:f.A]+f.Replacement+c[0][f.B:] != c[1] {
+			t.Errorf("%q: %q -> %q", c[0], f.Quote, f.Replacement)
+		}
+	}
+}
+
+func TestNotesStayNearAndOutOfDeadText(t *testing.T) {
+	x := "\\begin{itemize}\n\n\\item One bad thing.\n\\item Two.\n\\end{itemize}\n\nText \\iffalse hidden\n\nmore \\fi end.\n\n"
+	_, block := scan(blankComments(x))
+	if block[at(x, "\n\n\\item")] || !block[at(x, "\\item Two")] || block[at(x, "hidden")+6] {
+		t.Error("wrong places for notes in lists or disabled text")
+	}
+}
+
+func TestStandaloneChaptersAndCustomRefs(t *testing.T) {
+	dir := t.TempDir()
+	write := func(n, s string) { os.WriteFile(filepath.Join(dir, n), []byte(s), 0o644) }
+	write("main.tex", "\\documentclass{book}\\begin{document}\\input{ch}\\figref{fig:a} \\iffalse \\ref{dead} \\fi\\end{document}")
+	write("ch.tex", "\\documentclass{standalone}\\begin{document}\\label{fig:a}\\end{document}")
+	s, err := load(dir, "")
+	if err != nil || s.Order[0] != "main.tex" {
+		t.Fatal(err, s)
+	}
+	if fs := s.lint(); len(fs) != 0 {
+		t.Errorf("false alarm: %s", fs[0].Problem)
+	}
+}
+
+func TestRepeatsAreFolded(t *testing.T) {
+	r := &Result{Findings: []*Finding{
+		{File: "a", A: 0, B: 10, Pass: "mechanics", Applied: true},
+		{File: "a", A: 4, B: 10, Pass: "mechanics", Title: "same typo"},
+		{File: "a", A: 0, B: 30, Pass: "argument", Severity: "must", Verdict: "confirmed", Problem: "jones is missing", Title: "keep"},
+		{File: "a", A: 20, B: 28, Pass: "lint", Quote: `\cite{jones}`, Title: "same citation"},
+		{File: "a", A: 12, B: 18, Pass: "lint", Quote: `\cite{smith}`, Title: "keep"},
+	}}
+	r.dropRepeats()
+	if len(r.Findings) != 3 || len(r.Merged) != 2 {
+		t.Errorf("kept %d, folded %d", len(r.Findings), len(r.Merged))
+	}
+}
+
+func TestTeXSeesNoCredentials(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "secret")
+	t.Setenv("ANTHROPIC_API_KEY", "secret")
+	out, err := runTeX(t.Context(), 5*time.Second, t.TempDir(), "p", "env")
+	if err != nil || strings.Contains(string(out), "secret") {
+		t.Error("credentials reached a LaTeX process")
+	}
+	start := time.Now()
+	if _, err := runTeX(t.Context(), 300*time.Millisecond, t.TempDir(), "p", "sh", "-c", "sleep 30 & sleep 30"); err == nil || time.Since(start) > 4*time.Second {
+		t.Error("the time limit must stop child processes too")
 	}
 }
 

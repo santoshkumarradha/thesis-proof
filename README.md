@@ -4,7 +4,7 @@ Proofreads a whole LaTeX thesis and gives you back a marked-up PDF. Your own fil
 
 ## Run it
 
-You need [Docker](https://docs.docker.com/get-docker/) and a Claude account.
+You need [Docker](https://docs.docker.com/get-docker/), a Claude account, and [Claude Code](https://code.claude.com/docs) once, to create a token.
 
 1. Get the tool:
 
@@ -12,7 +12,7 @@ You need [Docker](https://docs.docker.com/get-docker/) and a Claude account.
    git clone https://github.com/santoshkumarradha/thesis-proof && cd thesis-proof
    ```
 
-2. Create a token with [Claude Code](https://code.claude.com/docs), and copy what it prints:
+2. Create a token and copy what it prints:
 
    ```bash
    claude setup-token

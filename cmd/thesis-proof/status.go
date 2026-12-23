@@ -77,7 +77,11 @@ func (s *Status) step(stage string, ok bool) {
 		s.failed[stage]++
 	}
 	if !s.tty && s.done[stage] == s.total[stage] {
-		fmt.Fprintf(s.w, "  ✓ %-26s %s\n", stage, clock(time.Since(s.start)))
+		mark, note := "✓", ""
+		if s.failed[stage] > 0 {
+			mark, note = "!", fmt.Sprintf("  %d did not finish", s.failed[stage])
+		}
+		fmt.Fprintf(s.w, "  %s %-26s %s%s\n", mark, stage, clock(time.Since(s.start)), note)
 	}
 }
 

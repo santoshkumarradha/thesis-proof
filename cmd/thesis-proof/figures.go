@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Figure is a suggested illustration. It never enters the author's text.
@@ -37,7 +37,7 @@ const figureHead = `\documentclass[border=6pt]{standalone}
 `
 
 // Drawing code comes from a model that has read an untrusted document, so file and code access is refused.
-var reUnsafeTeX = regexp.MustCompile(`\\(?:input|include|openin|openout|read|write|immediate|special|catcode|csname|directlua|usepackage|documentclass|verbatiminput|includegraphics|pgfplotstableread|begin\s*\{document\}|end\s*\{document\})(?:[^a-zA-Z]|$)|\^\^`)
+var reUnsafeTeX = regexp.MustCompile(`\\(?:input|include|InputIfFileExists|IfFileExists|lstinputlisting|scantokens|@@input|openin|openout|read|write|immediate|special|catcode|csname|directlua|usepackage|documentclass|verbatiminput|includegraphics|pgfplotstableread|begin\s*\{document\}|end\s*\{document\})(?:[^a-zA-Z]|$)|\^\^`)
 
 func (r *reviewer) figures(ctx context.Context, limit int) []*Figure {
 	var plan struct {
@@ -52,8 +52,8 @@ For each one, "evidence" must hold 3 to 8 exact quotes from the thesis that toge
 "anchor" is a short exact quote from the paragraph the figure should follow, in "file" at "line".`, limit), true,
 		obj(M{"figures": list(obj(M{"title": str("at most 8 words"), "why": str("what the reader gains, in one sentence"), "file": str("path from the === header ==="),
 			"line": M{"type": "integer"}, "anchor": str("exact quote"), "design": str("elements, labels, arrows"), "evidence": list(str("exact quote"))}))}), &plan)
-	st.step(stageFigures, ok)
 	if !ok {
+		st.step(stageFigures, false)
 		return nil
 	}
 	var keep []*Figure
@@ -81,6 +81,7 @@ For each one, "evidence" must hold 3 to 8 exact quotes from the thesis that toge
 		}
 	}
 	st.expect(stageFigures, len(keep))
+	st.step(stageFigures, true)
 	var wg sync.WaitGroup
 	good := make([]bool, len(keep))
 	for i, g := range keep {
@@ -137,15 +138,11 @@ Colours ink, accent, soft and line exist already, as do the libraries arrows.met
 		}
 		tex := figureHead + d.TikZ + "\n\\end{document}\n"
 		os.WriteFile(filepath.Join(dir, "figure.tex"), []byte(tex), 0o600)
-		cmd := exec.CommandContext(ctx, "pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "figure.tex")
-		cmd.Dir, cmd.Env = dir, append(os.Environ(), "openin_any=p", "openout_any=p")
-		if log, err := cmd.CombinedOutput(); err != nil {
+		if log, err := runTeX(ctx, time.Minute, dir, "p", "pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "figure.tex"); err != nil {
 			feedback = "\nYour last attempt did not compile:\n" + d.TikZ + "\n\nError:\n" + firstError(string(log))
 			continue
 		}
-		png := exec.CommandContext(ctx, "pdftoppm", "-r", "130", "-png", "-singlefile", "figure.pdf", "figure")
-		png.Dir = dir
-		if err := png.Run(); err != nil {
+		if _, err := runTeX(ctx, time.Minute, dir, "p", "pdftoppm", "-r", "130", "-png", "-singlefile", "figure.pdf", "figure"); err != nil {
 			r.c.fail(fmt.Sprintf("figure %d", id), "could not render it for inspection: "+err.Error())
 			return false
 		}
