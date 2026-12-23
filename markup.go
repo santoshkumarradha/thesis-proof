@@ -1,0 +1,450 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Environments in which ordinary running text appears.
+var proseEnvs = map[string]bool{"document": true, "abstract": true, "quote": true, "quotation": true, "itemize": true, "enumerate": true,
+	"description": true, "center": true, "flushleft": true, "theorem": true, "lemma": true, "proof": true, "definition": true,
+	"remark": true, "example": true, "corollary": true, "proposition": true}
+
+var verbatimEnvs = map[string]bool{"verbatim": true, "lstlisting": true, "minted": true, "comment": true, "Verbatim": true}
+
+// scan reports, for every byte offset, whether inline markup may be inserted
+// there and whether a note between paragraphs may be.
+func scan(t string) (inline, block []bool) {
+	n := len(t)
+	inline, block = make([]bool, n+1), make([]bool, n+1)
+	isMain := strings.Contains(t, `\begin{document}`)
+	depth, math := 0, ""
+	var envs []string
+	set := func(i int) {
+		if depth > 0 || math != "" {
+			return
+		}
+		in, bl, doc := true, true, !isMain
+		for _, e := range envs {
+			in = in && proseEnvs[e]
+			bl = bl && (e == "document" || e == "abstract")
+			doc = doc || e == "document"
+		}
+		inline[i], block[i] = in && doc, bl && doc
+	}
+	isLetter := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '@' }
+	for i := 0; i < n; {
+		set(i)
+		switch c := t[i]; {
+		case c == '%':
+			for i < n && t[i] != '\n' {
+				i++
+			}
+		case c == '\\' && i+1 < n:
+			j := i + 1
+			if isLetter(t[j]) {
+				for j < n && isLetter(t[j]) {
+					j++
+				}
+				if j < n && t[j] == '*' {
+					j++
+				}
+			} else {
+				j++
+			}
+			cmd := t[i:j]
+			switch {
+			case strings.TrimSuffix(cmd, "*") == `\verb` && j < n:
+				if k := strings.IndexByte(t[j+1:], t[j]); k >= 0 {
+					j += k + 2
+				}
+			case cmd == `\(`:
+				math = `\)`
+			case cmd == `\[`:
+				math = `\]`
+			case cmd == math:
+				math = ""
+			case cmd == `\begin` || cmd == `\end`:
+				if j < n && t[j] == '{' {
+					if k := strings.IndexByte(t[j:], '}'); k > 0 {
+						name := t[j+1 : j+k]
+						j += k + 1
+						if cmd == `\begin` {
+							envs = append(envs, name)
+							if verbatimEnvs[name] {
+								if e := strings.Index(t[j:], `\end{`+name+`}`); e >= 0 {
+									j += e
+								}
+							} else {
+								j = skipArgs(t, j)
+							}
+						} else {
+							for k := len(envs) - 1; k >= 0; k-- {
+								if envs[k] == name {
+									envs = envs[:k]
+									break
+								}
+							}
+						}
+					}
+				}
+			case math == "":
+				j = skipArgs(t, j)
+			}
+			i = j
+		case c == '$':
+			tok := "$"
+			if strings.HasPrefix(t[i:], "$$") && math != "$" {
+				tok = "$$"
+			}
+			if math == tok {
+				math = ""
+			} else if math == "" {
+				math = tok
+			}
+			i += len(tok)
+		default:
+			if c == '{' {
+				depth++
+			} else if c == '}' && depth > 0 {
+				depth--
+			}
+			i++
+		}
+	}
+	set(n)
+	return
+}
+
+// skipArgs steps over the [..] and {..} arguments that follow a command.
+func skipArgs(t string, j int) int {
+	for {
+		k, nl := j, 0
+		for k < len(t) && (t[k] == ' ' || t[k] == '\t' || t[k] == '\n') {
+			if t[k] == '\n' {
+				nl++
+			}
+			k++
+		}
+		if nl > 1 || k >= len(t) || (t[k] != '{' && t[k] != '[') {
+			return j
+		}
+		end := closing(t, k)
+		if end < 0 {
+			return j
+		}
+		j = end
+	}
+}
+
+func closing(t string, i int) int {
+	want := byte('}')
+	if t[i] == '[' {
+		want = ']'
+	}
+	depth := 0
+	for j := i; j < len(t); j++ {
+		switch t[j] {
+		case '\\':
+			j++
+			continue
+		case '{':
+			depth++
+		case '}':
+			depth--
+		}
+		if depth < 0 {
+			return -1
+		}
+		if j > i && t[j] == want && depth == 0 {
+			return j + 1
+		}
+	}
+	return -1
+}
+
+var texEsc = map[rune]string{'\\': `\textbackslash{}`, '{': `\{`, '}': `\}`, '$': `\$`, '&': `\&`, '#': `\#`, '%': `\%`, '_': `\_`,
+	'^': `\textasciicircum{}`, '~': `\textasciitilde{}`, '<': `\textless{}`, '>': `\textgreater{}`, '|': `\textbar{}`, '`': `'`,
+	'‘': "`", '’': "'", '“': "``", '”': "''", '–': "--", '—': "---", '…': "...", '→': `\ensuremath{\rightarrow}`, '×': `\ensuremath{\times}`, '≥': `\ensuremath{\ge}`, '≤': `\ensuremath{\le}`, '≠': `\ensuremath{\ne}`,
+	'≈': `\ensuremath{\approx}`, '−': "-", '\u00a0': " ", 'α': `\ensuremath{\alpha}`, 'β': `\ensuremath{\beta}`, 'γ': `\ensuremath{\gamma}`, 'δ': `\ensuremath{\delta}`, 'ε': `\ensuremath{\epsilon}`, 'θ': `\ensuremath{\theta}`,
+	'λ': `\ensuremath{\lambda}`, 'μ': `\ensuremath{\mu}`, 'π': `\ensuremath{\pi}`, 'σ': `\ensuremath{\sigma}`, 'τ': `\ensuremath{\tau}`, 'φ': `\ensuremath{\phi}`, 'Δ': `\ensuremath{\Delta}`, 'Σ': `\ensuremath{\Sigma}`, '²': "2", '±': `\ensuremath{\pm}`, '•': "-"}
+
+// esc makes arbitrary text safe to typeset with any LaTeX engine.
+func esc(s string) string {
+	var b strings.Builder
+	open := false
+	for _, r := range strings.Join(strings.Fields(s), " ") {
+		if r == '"' {
+			if open = !open; open {
+				b.WriteString("``")
+			} else {
+				b.WriteString("''")
+			}
+		} else if e, ok := texEsc[r]; ok {
+			b.WriteString(e)
+		} else if r < 128 || (r >= 'À' && r <= 'ſ' && r != '÷') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	return b.String()
+}
+
+const markupPreamble = `
+% --- added by thesis-proof ---
+\makeatletter
+\@ifpackageloaded{xcolor}{}{\usepackage{xcolor}}
+\@ifpackageloaded{ulem}{}{\usepackage[normalem]{ulem}}
+\@ifpackageloaded{graphicx}{}{\usepackage{graphicx}}
+\AtBeginDocument{\@ifpackageloaded{hyperref}%
+  {\def\PRlink#1#2{\hyperlink{#1}{#2}}\def\PRtarget#1{\raisebox{2ex}[0pt][0pt]{\hypertarget{#1}{}}}}%
+  {\def\PRlink#1#2{#2}\def\PRtarget#1{}}}
+\makeatother
+\definecolor{PRmust}{RGB}{196,30,30}
+\definecolor{PRshould}{RGB}{176,98,0}
+\definecolor{PRcould}{RGB}{96,96,104}
+\definecolor{PRnew}{RGB}{0,84,180}
+\newcommand{\PRdel}[1]{{\color{PRmust}\sout{#1}}}
+\newcommand{\PRins}[1]{{\color{PRnew}#1}}
+\newcommand{\PRtag}[2]{\label{PR:#2}\textsuperscript{\normalfont\sffamily\bfseries\color{#1}\PRlink{PRd:#2}{#2}}}
+\newcommand{\PRrule}[2]{\par\noindent{\color{#1}\vrule width 1.4pt}\hspace{7pt}%
+  \parbox{\dimexpr\linewidth-9pt\relax}{\normalfont\footnotesize\sffamily\raggedright #2}\par}
+\newcommand{\PRnote}[3]{\par\nobreak\vskip 3pt\PRrule{#1}{{\bfseries\color{#1}\PRlink{PRd:#2}{#2}}\enspace #3}\vskip 5pt}
+\newcommand{\PRdetail}[5]{\par\vskip 7pt\PRtarget{PRd:#2}\PRrule{#1}{{\bfseries\color{#1}#2\enspace #3}\hfill{\color{PRcould}#4}\\[1pt]#5}}
+`
+
+var (
+	reBlocky   = regexp.MustCompile(`\\(?:begin|end|item|chapter|(?:sub)*section|paragraph|input|include|par|label|footnote)\b|\n[ \t]*\n`)
+	reNoStrike = regexp.MustCompile(`[\\{}$&#^_%]`)
+	reParaEnd  = regexp.MustCompile(`\n[ \t]*\r?\n|\\end\{document\}|\\(?:chapter|section|subsection)\b|$`)
+)
+
+// diffWords trims the words shared at both ends of a replacement.
+func diffWords(old, new string) (pre, del, ins, post string) {
+	o, w := strings.Fields(old), strings.Fields(new)
+	p := 0
+	for p < len(o) && p < len(w) && o[p] == w[p] {
+		p++
+	}
+	s := 0
+	for s < len(o)-p && s < len(w)-p && o[len(o)-1-s] == w[len(w)-1-s] {
+		s++
+	}
+	j := func(x []string) string { return strings.Join(x, " ") }
+	return j(o[:p]), j(o[p : len(o)-s]), j(w[p : len(w)-s]), j(o[len(o)-s:])
+}
+
+type insert struct {
+	pos, rank, end int // rank orders insertions at one position; end>0 replaces text up to end
+	s              string
+}
+
+// markFile writes the markup for one file. With inline=false only notes are added.
+func markFile(clean, orig string, fs []*Finding, figs []*Figure, inlineOK bool) string {
+	inline, block := scan(clean)
+	var ins []insert
+	var taken [][2]int
+	free := func(a, b int) bool {
+		for _, t := range taken {
+			if a < t[1] && b > t[0] {
+				return false
+			}
+		}
+		return true
+	}
+	fs = append([]*Finding(nil), fs...)
+	sort.SliceStable(fs, func(i, j int) bool {
+		if fs[i].Applied != fs[j].Applied {
+			return fs[i].Applied
+		}
+		if fs[i].A != fs[j].A {
+			return fs[i].A < fs[j].A
+		}
+		return fs[i].B > fs[j].B
+	})
+	noteAt := func(pos int) int {
+		for _, m := range reParaEnd.FindAllStringIndex(clean[pos:], -1) {
+			if block[pos+m[0]] {
+				return pos + m[0]
+			}
+		}
+		return -1
+	}
+	for _, f := range fs {
+		src := orig[f.A:f.B]
+		can := inlineOK && inline[f.A] && inline[f.B] && !reBlocky.MatchString(src) && free(f.A, f.B)
+		if f.Applied {
+			s := f.Replacement
+			if can && !reNoStrike.MatchString(src+s) {
+				pre, del, in, post := diffWords(src, s)
+				var parts []string
+				for _, p := range [][2]string{{"", pre}, {`\PRdel`, del}, {`\PRins`, in}, {"", post}} {
+					if p[1] != "" && p[0] != "" {
+						parts = append(parts, p[0]+"{"+p[1]+"}")
+					} else if p[1] != "" {
+						parts = append(parts, p[1])
+					}
+				}
+				s = strings.Join(parts, " ")
+			}
+			ins = append(ins, insert{f.A, 3, f.B, s})
+			taken = append(taken, [2]int{f.A, f.B})
+			continue
+		}
+		if !f.InText() {
+			continue
+		}
+		color := "PR" + f.Severity
+		note := esc(f.Title)
+		switch {
+		case can:
+			ins = append(ins, insert{f.A, 2, 0, `{\color{` + color + `}`}, insert{f.B, 0, 0, fmt.Sprintf(`}\PRtag{%s}{%d}`, color, f.N)})
+			taken = append(taken, [2]int{f.A, f.B})
+		case inlineOK && inline[f.B] && free(f.B-1, f.B+1):
+			ins = append(ins, insert{f.B, 1, 0, fmt.Sprintf(`\PRtag{%s}{%d}`, color, f.N)})
+		}
+		if at := noteAt(f.B); at >= 0 {
+			ins = append(ins, insert{at, 1, 0, fmt.Sprintf("\n\\PRnote{%s}{%d}{%s}\n", color, f.N, note)})
+		}
+	}
+	for _, g := range figs {
+		if at := noteAt(g.B); at >= 0 {
+			ins = append(ins, insert{at, 1, 0, fmt.Sprintf("\n\\PRnote{PRnew}{F%d}{Suggested figure: %s (shown at the back)}\n", g.N, esc(g.Title))})
+		}
+	}
+	sort.SliceStable(ins, func(i, j int) bool {
+		if ins[i].pos != ins[j].pos {
+			return ins[i].pos < ins[j].pos
+		}
+		return ins[i].rank < ins[j].rank
+	})
+	var b strings.Builder
+	pos := 0
+	for _, x := range ins {
+		if x.pos < pos {
+			continue
+		}
+		b.WriteString(orig[pos:x.pos])
+		b.WriteString(x.s)
+		pos = max(x.pos, x.end)
+	}
+	b.WriteString(orig[pos:])
+	return b.String()
+}
+
+func frontPage(r *Result) string {
+	var b strings.Builder
+	n := map[string]int{}
+	fixed := 0
+	for _, f := range r.Findings {
+		if f.Applied {
+			fixed++
+		} else {
+			n[f.Severity]++
+		}
+	}
+	b.WriteString("\n{\\normalfont\\thispagestyle{empty}\\setlength{\\parindent}{0pt}\\setlength{\\parskip}{0pt}\\sffamily\\raggedright\n{\\Large\\bfseries Proofreading copy}\\par\\vskip 10pt\n")
+	fmt.Fprintf(&b, "{\\color{PRmust}\\bfseries %d} to fix\\quad{\\color{PRshould}\\bfseries %d} to consider\\quad{\\color{PRcould}\\bfseries %d} minor\\quad{\\color{PRnew}\\bfseries %d} corrected for you\\par\n", n["must"], n["should"], n["could"], fixed)
+	b.WriteString("\\vskip 16pt{\\bfseries How to read this copy}\\par\\vskip 4pt{\\small\\PRdel{removed} \\PRins{added}: a correction already made\\par\\vskip 2pt{\\color{PRmust}Red text}: fix this\\quad{\\color{PRshould}Amber text}: consider this\\par\\vskip 2pt A short note follows the paragraph. The same number at the back gives the full explanation.\\par}\n")
+	if len(r.Priorities) > 0 {
+		b.WriteString("\\vskip 16pt{\\bfseries Start here}\\par\n")
+		for _, p := range r.Priorities {
+			fmt.Fprintf(&b, "\\PRdetail{PR%s}{%d}{%s}{}{%s}\n", p.F.Severity, p.F.N, esc(p.F.Title), esc(p.Why))
+		}
+	}
+	if len(r.Failures) > 0 {
+		fmt.Fprintf(&b, "\\vskip 16pt{\\bfseries Incomplete}\\par\\vskip 4pt{\\small %d checks did not finish, so parts of this thesis were not fully reviewed. See report.md.\\par}\n", len(r.Failures))
+	}
+	b.WriteString("\\clearpage\\setcounter{page}{1}}\n")
+	return b.String()
+}
+
+func backPages(r *Result, src *Source) string {
+	var b strings.Builder
+	b.WriteString("\n\\clearpage\n{\\normalfont\\setlength{\\parindent}{0pt}\\setlength{\\parskip}{0pt}\\sffamily\\raggedright\n")
+	if len(r.Figures) > 0 {
+		b.WriteString("{\\Large\\bfseries Suggested figures}\\par\\vskip 4pt{\\small Drafts for you to accept, change or ignore. They are not part of your thesis. Editable TikZ sources are in the figures folder.\\par}\n")
+		for _, g := range r.Figures {
+			fmt.Fprintf(&b, "\\vskip 14pt\\begin{minipage}{\\linewidth}\\PRtarget{PRd:F%d}{\\bfseries\\color{PRnew}F%d\\enspace %s}\\par\\vskip 6pt{\\centering\\includegraphics[width=0.92\\linewidth,height=0.38\\textheight,keepaspectratio]{proof-figure-%d.pdf}\\par}\\vskip 5pt{\\footnotesize %s\\par\\vskip 2pt{\\color{PRcould}For %s, line %d. %s}\\par}\\end{minipage}\\par\n",
+				g.N, g.N, esc(g.Title), g.N, esc(g.Caption), esc(g.File), g.Line, esc(g.Why))
+		}
+		b.WriteString("\\clearpage\n")
+	}
+	b.WriteString("{\\Large\\bfseries Notes in detail}\\par\n")
+	section := func(head, intro string, keep func(*Finding) bool) {
+		started := false
+		for _, name := range src.Order {
+			fileShown := false
+			for _, f := range r.Findings {
+				if f.File != name || f.Applied || !keep(f) {
+					continue
+				}
+				if !started && head != "" {
+					fmt.Fprintf(&b, "\\vskip 22pt{\\large\\bfseries %s}\\par\\vskip 3pt{\\small %s\\par}\n", head, intro)
+				}
+				started = true
+				if !fileShown {
+					fmt.Fprintf(&b, "\\vskip 12pt{\\small\\bfseries\\color{PRcould}%s\\par}\n", esc(name))
+					fileShown = true
+				}
+				body := ""
+				if q := esc(f.Quote); len([]rune(f.Quote)) <= 220 {
+					body = "{\\itshape " + q + "}\\\\[2pt]"
+				}
+				body += esc(f.Problem)
+				if f.Suggestion != "" {
+					body += "\\\\[2pt]{\\bfseries Suggestion:} " + esc(f.Suggestion)
+				}
+				if f.Verdict == "uncertain" && f.Reason != "" {
+					body += "\\\\[2pt]{\\color{PRcould}Why uncertain: " + esc(f.Reason) + "}"
+				}
+				fmt.Fprintf(&b, "\\PRdetail{PR%s}{%d}{%s}{line %d}{%s}\n", f.Severity, f.N, esc(f.Title), f.Line, body)
+			}
+		}
+	}
+	section("", "", func(f *Finding) bool { return f.InText() })
+	section("Minor points", "Not marked in the text.", func(f *Finding) bool { return !f.InText() && f.Verdict != "uncertain" && f.Verdict != "" })
+	section("Your judgement needed", "The second check could not settle these from the thesis alone, or did not run.", func(f *Finding) bool {
+		return !f.InText() && (f.Verdict == "uncertain" || f.Verdict == "")
+	})
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// markAll returns the marked text of every reviewed file.
+func markAll(src *Source, r *Result, inlineOK bool) map[string]string {
+	out := map[string]string{}
+	for _, name := range src.Order {
+		if src.Preamble[name] {
+			continue
+		}
+		var fs []*Finding
+		for _, f := range r.Findings {
+			if f.File == name {
+				fs = append(fs, f)
+			}
+		}
+		var gs []*Figure
+		for _, g := range r.Figures {
+			if g.File == name {
+				gs = append(gs, g)
+			}
+		}
+		out[name] = markFile(src.Clean[name], src.Text[name], fs, gs, inlineOK)
+	}
+	main := src.Order[0]
+	t := out[main]
+	c := blankComments(t)
+	if i := strings.LastIndex(c, `\end{document}`); i >= 0 {
+		t = t[:i] + backPages(r, src) + t[i:]
+	}
+	if i := strings.Index(c, `\begin{document}`); i >= 0 {
+		j := i + len(`\begin{document}`)
+		t = t[:i] + markupPreamble + t[i:j] + frontPage(r) + t[j:]
+	}
+	out[main] = t
+	return out
+}

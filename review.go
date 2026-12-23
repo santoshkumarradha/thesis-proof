@@ -1,0 +1,459 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+)
+
+type Finding struct {
+	File        string `json:"file"`
+	Line        int    `json:"line"`
+	Quote       string `json:"quote"`
+	Title       string `json:"title"`
+	Problem     string `json:"problem"`
+	Suggestion  string `json:"suggestion"`
+	Replacement string `json:"replacement"`
+	Severity    string `json:"severity"`
+	Confidence  string `json:"confidence"`
+
+	Pass    string `json:"pass,omitempty"`
+	Verdict string `json:"verdict,omitempty"` // confirmed, uncertain, refuted, or empty when unchecked
+	Reason  string `json:"reason,omitempty"`
+	Applied bool   `json:"applied"`
+	N       int    `json:"number,omitempty"`
+	A       int    `json:"-"`
+	B       int    `json:"-"`
+	Unique  bool   `json:"-"`
+}
+
+// InText says whether the finding earns a mark in the text. Doubtful and minor points stay at the back.
+func (f *Finding) InText() bool {
+	return !f.Applied && f.Verdict == "confirmed" && f.Severity != "could"
+}
+
+type Priority struct {
+	F   *Finding
+	Why string
+}
+
+type Result struct {
+	Findings   []*Finding
+	Refuted    []*Finding
+	Figures    []*Figure
+	Priorities []Priority
+	Failures   []string
+	Warnings   []string
+	Ungrounded int
+	Merged     int
+	Jobs       int
+	Cost       float64
+	Notes      []string // how the PDFs were built
+}
+
+var findingsSchema = obj(M{"findings": list(obj(M{
+	"file":        str("path exactly as in the === header ==="),
+	"line":        M{"type": "integer", "description": "line number where the quote starts"},
+	"quote":       str("shortest exact excerpt that shows the problem, copied character for character without the line-number prefix"),
+	"title":       str("the point in at most 9 plain words, readable on its own"),
+	"problem":     str("what is wrong and how you know, in one to three sentences"),
+	"suggestion":  str("the concrete change to make, in one or two sentences"),
+	"replacement": str("text that can replace the quote exactly, or an empty string when the author must decide"),
+	"severity":    enum("must", "should", "could"),
+	"confidence":  enum("high", "medium", "low"),
+}))})
+
+const rules = `
+Rules:
+- severity: "must" = wrong, contradictory, unsupported or broken; "should" = clearly improves the thesis; "could" = minor.
+- Report only what you can demonstrate from the text. Never invent facts, results, sources or numbers, and never suggest that the author add a specific value you do not have.
+- Before saying something is missing or undefined, check that it is not simply elsewhere.
+- Respect field conventions and the author's voice. Do not report LaTeX or layout matters.
+- One entry per underlying issue. Few strong findings beat many weak ones; an empty list is a good answer.
+`
+
+type pass struct{ name, task string }
+
+var chunkPasses = []pass{
+	{"mechanics", `Proofread this excerpt for objective errors only: spelling, grammar, agreement, punctuation, articles, missing or repeated words.
+No style preferences. Leave quoted material, names and text marked [sic] alone. Keep the author's US or UK spelling.
+Quote only the few words around each error, and give a minimal replacement that preserves the meaning and all LaTeX.`},
+	{"clarity", `Find at most 4 passages in this excerpt that would make a careful reader stop or misread: ambiguous referents, tangled sentences, buried points, wording stronger or weaker than intended.
+Ignore spelling and grammar. The excerpt may start or end mid-section, so do not report missing context.`},
+}
+
+var wholePasses = []pass{
+	{"argument", `Read the whole thesis as a demanding but fair examiner. Trace each research question and claimed contribution from the introduction through the results to the conclusion.
+Report unanswered questions, claims stronger than their evidence, contradictions, causal language on correlational evidence, and important limitations left unstated.`},
+	{"numbers", `Check quantitative statements across the thesis against tables, captions, equations and one another. Recompute percentages, differences, averages and counts.
+Report only real mismatches, allow for rounding, and show the arithmetic.`},
+	{"consistency", `Find inconsistencies across chapters: one concept under several names, one symbol with conflicting meanings within a chapter, acronyms never defined, conflicting descriptions of the same method or dataset, a term spelled or hyphenated in different ways.
+Report each inconsistency once, at the place that should change.`},
+	{"structure", `Outline the whole thesis in reverse. Report material that sits in the wrong place, substantial repetition between chapters, roadmap statements that do not match the actual structure, and promises of content that never appears.`},
+	{"citations", `Report specific factual claims about prior work or the world that need a citation and have none nearby, and citations whose bibliography entry (title, year, venue) clearly does not fit the claim.
+You cannot look sources up, so never say whether a source exists.`},
+}
+
+var (
+	reProtected = regexp.MustCompile(`\$[^$]*\$|\\[a-zA-Z]+\*?|\\.|\d+(?:[.,]\d+)*|[{}\[\]&#~^_%$]`)
+	reNegation  = regexp.MustCompile(`(?i)\b(?:not|no|never|none|without|cannot)\b|n't\b`)
+)
+
+// safeFix allows only small wording changes that leave LaTeX, maths, numbers and negation untouched.
+func safeFix(f *Finding, src string) bool {
+	if (f.Pass != "mechanics" && f.Pass != "lint") || f.Replacement == "" || f.Replacement == src || f.Confidence != "high" || !f.Unique {
+		return false
+	}
+	if strings.Join(reProtected.FindAllString(src, -1), "\x00") != strings.Join(reProtected.FindAllString(f.Replacement, -1), "\x00") {
+		return false
+	}
+	if len(reNegation.FindAllString(src, -1)) != len(reNegation.FindAllString(f.Replacement, -1)) {
+		return false
+	}
+	_, del, ins, _ := diffWords(src, f.Replacement)
+	return max(len(strings.Fields(del)), len(strings.Fields(ins))) <= 4
+}
+
+type reviewer struct {
+	src *Source
+	c   *Claude
+	st  *Status
+	mu  sync.Mutex
+	raw []*Finding
+}
+
+func (r *reviewer) run(ctx context.Context, stage, name string, p pass, body string, whole bool) {
+	var out struct {
+		Findings []*Finding `json:"findings"`
+	}
+	ok := r.c.ask(ctx, name, p.task+"\n"+rules+body, whole, findingsSchema, &out)
+	if ok {
+		r.mu.Lock()
+		for _, f := range out.Findings {
+			f.Pass, f.Applied, f.Verdict, f.Reason, f.N = p.name, false, "", "", 0
+			r.raw = append(r.raw, f)
+		}
+		r.mu.Unlock()
+		for _, f := range out.Findings {
+			r.st.found(f)
+		}
+	}
+	r.st.step(stage, ok)
+}
+
+// ground keeps findings whose quote really is in the source and drops exact repeats.
+func (r *reviewer) ground() (kept []*Finding, dropped int) {
+	seen := map[string]bool{}
+	for _, f := range r.raw {
+		a, b, unique, ok := r.src.locate(f.File, f.Quote, f.Line)
+		if !ok || r.src.Preamble[f.File] {
+			dropped++
+			continue
+		}
+		f.A, f.B, f.Unique, f.Line = a, b, unique, lineOf(r.src.Clean[f.File], a)
+		if f.Pass == "mechanics" || f.Pass == "lint" {
+			key := fmt.Sprint(f.File, a, b, f.Replacement, f.Pass == "lint" && f.Replacement == "")
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		kept = append(kept, f)
+	}
+	return
+}
+
+func batches(fs []*Finding, n int) [][]*Finding {
+	by := map[string][]*Finding{}
+	var files []string
+	for _, f := range fs {
+		if by[f.File] == nil {
+			files = append(files, f.File)
+		}
+		by[f.File] = append(by[f.File], f)
+	}
+	var out [][]*Finding
+	for _, name := range files {
+		g := by[name]
+		sort.SliceStable(g, func(i, j int) bool { return g[i].A < g[j].A })
+		for len(g) > n {
+			out, g = append(out, g[:n]), g[n:]
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// checkFixes has every small correction confirmed in context by a second reader before it is applied.
+func (r *reviewer) checkFixes(ctx context.Context, n int, fs []*Finding) {
+	var b strings.Builder
+	b.WriteString(`Another proofreader proposed these corrections. For each, compare the sentence before and after.
+Use "confirmed" only if the original is objectively wrong and the replacement fixes it without changing meaning, tone or technical content.
+Use "refuted" if the original was acceptable, or the change is a preference or introduces an error. Otherwise use "uncertain". Return one verdict per id.
+`)
+	for i, f := range fs {
+		t := r.src.Clean[f.File]
+		a, z := max(0, f.A-160), min(len(t), f.B+160)
+		fmt.Fprintf(&b, "\n[%d] context: ...%s...\n    replace: %s\n    with: %s\n    because: %s\n", i, strings.Join(strings.Fields(strings.ToValidUTF8(t[a:z], "")), " "), f.Quote, f.Replacement, f.Problem)
+	}
+	var out struct {
+		Verdicts []struct {
+			ID      int    `json:"id"`
+			Verdict string `json:"verdict"`
+			Reason  string `json:"reason"`
+		} `json:"verdicts"`
+	}
+	ok := r.c.ask(ctx, fmt.Sprintf("check corrections %d", n), b.String(), false,
+		obj(M{"verdicts": list(obj(M{"id": M{"type": "integer"}, "verdict": enum("confirmed", "refuted", "uncertain"), "reason": str("one short sentence")}))}), &out)
+	if ok {
+		for _, v := range out.Verdicts {
+			if v.ID >= 0 && v.ID < len(fs) {
+				fs[v.ID].Verdict, fs[v.ID].Reason = v.Verdict, v.Reason
+			}
+		}
+	}
+	r.st.step(stageCheck, ok)
+}
+
+// adjudicate merges findings about the same issue and tries to refute each one against the whole thesis.
+func (r *reviewer) adjudicate(ctx context.Context, n int, fs []*Finding) (merged map[*Finding]bool) {
+	var b strings.Builder
+	b.WriteString(`Several reviewers reported the issues below. First group ids that describe the same underlying issue, listing the clearest and most accurate one first. Every id belongs to exactly one group.
+Then try hard to refute each group by checking the whole thesis, including other chapters, captions, footnotes and appendices:
+- "refuted": the thesis shows the point is wrong, already handled elsewhere, a misreading, or normal practice in the field.
+- "confirmed": you checked the relevant passages, the point holds, and the suggestion would make the thesis better without adding anything unsupported.
+- "uncertain": a matter of taste, or it cannot be settled from the thesis.
+Set severity yourself: "must", "should" or "could". Be strict with "must".
+`)
+	for i, f := range fs {
+		fmt.Fprintf(&b, "\n[%d] %s line %d (%s, %s)\n    quote: %s\n    title: %s\n    problem: %s\n    suggestion: %s\n", i, f.File, f.Line, f.Pass, f.Severity, f.Quote, f.Title, f.Problem, f.Suggestion)
+	}
+	var out struct {
+		Groups []struct {
+			IDs      []int  `json:"ids"`
+			Verdict  string `json:"verdict"`
+			Severity string `json:"severity"`
+			Reason   string `json:"reason"`
+		} `json:"groups"`
+	}
+	ok := r.c.ask(ctx, fmt.Sprintf("check findings %d (%s)", n, fs[0].File), b.String(), true,
+		obj(M{"groups": list(obj(M{"ids": list(M{"type": "integer"}), "verdict": enum("confirmed", "refuted", "uncertain"),
+			"severity": enum("must", "should", "could"), "reason": str("what you checked and found, in one or two sentences")}))}), &out)
+	merged = map[*Finding]bool{}
+	if ok {
+		used := map[int]bool{}
+		for _, g := range out.Groups {
+			var lead *Finding
+			for _, id := range g.IDs {
+				if id < 0 || id >= len(fs) || used[id] {
+					continue
+				}
+				used[id] = true
+				if lead == nil {
+					lead = fs[id]
+					lead.Verdict, lead.Severity, lead.Reason = g.Verdict, g.Severity, g.Reason
+				} else {
+					merged[fs[id]] = true
+				}
+			}
+		}
+	}
+	r.st.step(stageCheck, ok)
+	return merged
+}
+
+// prioritise picks the few findings that matter most. It may only choose from verified findings.
+func (r *reviewer) prioritise(ctx context.Context, fs []*Finding) []Priority {
+	var pick []*Finding
+	for _, f := range fs {
+		if f.InText() && f.Pass != "lint" {
+			pick = append(pick, f)
+		}
+	}
+	if len(pick) < 4 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("These verified findings are going back to the author. Choose up to 5 whose resolution would raise the quality of the thesis most, in order of importance, covering different issues. For each, say in one plain sentence why it matters for this thesis. Add no new claims.\n")
+	for i, f := range pick {
+		fmt.Fprintf(&b, "\n[%d] (%s) %s: %s\n", i, f.Severity, f.Title, f.Problem)
+	}
+	var out struct {
+		Top []struct {
+			ID  int    `json:"id"`
+			Why string `json:"why"`
+		} `json:"top"`
+	}
+	if !r.c.ask(ctx, "priorities", b.String(), false, obj(M{"top": list(obj(M{"id": M{"type": "integer"}, "why": str("one sentence")}))}), &out) {
+		return nil
+	}
+	var ps []Priority
+	seen := map[int]bool{}
+	for _, t := range out.Top {
+		if t.ID >= 0 && t.ID < len(pick) && !seen[t.ID] && len(ps) < 5 {
+			seen[t.ID] = true
+			ps = append(ps, Priority{pick[t.ID], t.Why})
+		}
+	}
+	return ps
+}
+
+func proofread(ctx context.Context, src *Source, o Options, out string, st *Status) (*Result, error) {
+	tmp, err := os.MkdirTemp("", "thesis-proof-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	c, err := newClaude(tmp, src.document(), o)
+	if err != nil {
+		return nil, err
+	}
+	c.cancel = cancel
+	st.spent = c.spent
+	r := &reviewer{src: src, c: c, st: st, raw: src.lint()}
+	for _, f := range r.raw {
+		st.found(f)
+	}
+	res := &Result{Warnings: src.Warnings}
+
+	// Compile the untouched thesis while the review runs, to tell old LaTeX errors from new ones.
+	base := make(chan build, 1)
+	go func() { base <- compile(ctx, src, nil, nil, filepath.Join(tmp, "original.pdf")) }()
+
+	// Whole-thesis readers, excerpt readers and figure design all start together.
+	var review sync.WaitGroup
+	spawn := func(fn func()) { review.Add(1); go func() { defer review.Done(); fn() }() }
+	st.expect(stageWhole, len(wholePasses))
+	for _, p := range wholePasses {
+		spawn(func() { r.run(ctx, stageWhole, p.name+" (whole thesis)", p, "", true) })
+	}
+	parts := src.chunks(12_000)
+	st.expect(stageRead, len(parts)*len(chunkPasses))
+	for _, k := range parts {
+		for _, p := range chunkPasses {
+			spawn(func() {
+				r.run(ctx, stageRead, fmt.Sprintf("%s %s:%d", p.name, k.file, k.start), p, "\n"+numbered(k.file, k.text, k.start), false)
+			})
+		}
+	}
+	figs := make(chan []*Figure, 1)
+	if o.Figures > 0 {
+		go func() { figs <- r.figures(ctx, o.Figures) }()
+	} else {
+		figs <- nil
+	}
+	review.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+
+	all, dropped := r.ground()
+	res.Ungrounded = dropped
+	var fixes, claims []*Finding
+	for _, f := range all {
+		switch {
+		case safeFix(f, src.Text[f.File][f.A:f.B]):
+			fixes = append(fixes, f)
+		case f.Pass == "lint":
+			f.Verdict = "confirmed" // established by code, not by a model
+		default:
+			claims = append(claims, f)
+		}
+	}
+	fb, cb := batches(fixes, 25), batches(claims, 14)
+	st.expect(stageCheck, len(fb)+len(cb))
+	var check sync.WaitGroup
+	var mu sync.Mutex
+	merged := map[*Finding]bool{}
+	for i, b := range fb {
+		check.Add(1)
+		go func() { defer check.Done(); r.checkFixes(ctx, i+1, b) }()
+	}
+	for i, b := range cb {
+		check.Add(1)
+		go func() {
+			defer check.Done()
+			m := r.adjudicate(ctx, i+1, b)
+			mu.Lock()
+			for f := range m {
+				merged[f] = true
+			}
+			mu.Unlock()
+		}()
+	}
+	check.Wait()
+	isFix := map[*Finding]bool{}
+	for _, f := range fixes {
+		isFix[f] = true
+	}
+	for _, f := range all {
+		if merged[f] {
+			res.Merged++
+		} else if f.Verdict == "refuted" {
+			res.Refuted = append(res.Refuted, f)
+		} else {
+			if isFix[f] && f.Verdict != "confirmed" {
+				f.Severity = "could"
+			}
+			res.Findings = append(res.Findings, f)
+		}
+	}
+	order := map[string]int{}
+	for i, n := range src.Order {
+		order[n] = i
+	}
+	sort.SliceStable(res.Findings, func(i, j int) bool {
+		a, b := res.Findings[i], res.Findings[j]
+		if a.File != b.File {
+			return order[a.File] < order[b.File]
+		}
+		return a.A < b.A
+	})
+	fixed := applyFixes(src, res.Findings, isFix)
+	n := 0
+	for _, f := range res.Findings {
+		if !f.Applied {
+			n++
+			f.N = n
+		}
+	}
+	res.Priorities = r.prioritise(ctx, res.Findings)
+	res.Figures = <-figs
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	res.Failures = c.failures
+	res.Cost, res.Jobs = c.spent()
+	return res, writeOutputs(ctx, src, res, fixed, out, <-base, st)
+}
+
+// applyFixes marks and applies confirmed corrections; overlapping ones are left to the author.
+func applyFixes(src *Source, fs []*Finding, isFix map[*Finding]bool) map[string]string {
+	out := map[string]string{}
+	for _, name := range src.Order {
+		t := src.Text[name]
+		var b strings.Builder
+		pos := 0
+		for _, f := range fs { // already sorted by position
+			if f.File != name || !isFix[f] || f.Verdict != "confirmed" || f.A < pos {
+				continue
+			}
+			b.WriteString(t[pos:f.A] + f.Replacement)
+			pos, f.Applied = f.B, true
+		}
+		if pos > 0 {
+			out[name] = b.String() + t[pos:]
+		}
+	}
+	return out
+}

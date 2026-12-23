@@ -1,0 +1,22 @@
+\chapter{Results}
+Table~\ref{tab:latency} reports median latency. AdaCache reduces latency from 120\,ms to 78\,ms on the vision workload, a reduction of 35\%. This improves on LRU, as argued by \cite{jones2019}.
+
+\begin{table}
+\centering
+\begin{tabular}{lrr}
+\toprule
+Workload & LRU (ms) & AdaCache (ms) \\
+\midrule
+Vision & 120 & 78 \\
+Speech & 200 & 150 \\
+Text & 80 & 60 \\
+\bottomrule
+\end{tabular}
+\caption{Median latency for four workloads.}
+\label{tab:latency}
+\end{table}
+
+The adaptive cache does not effect accuracy. Users of AdaCache returned more often than users of LRU, although users chose which system to use.
+
+\section{Conclusion}
+We showed that adaptive caching reduces latency and energy consumption on edge devices.

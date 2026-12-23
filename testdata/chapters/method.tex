@@ -1,0 +1,10 @@
+\chapter{Method}
+\label{ch:method}
+AdaCache keeps a cache of size $k$ and evicts entries using a learned score. Let $\lambda$ denote the request arrival rate. The hit ratio is
+\begin{equation}
+h = 1 - e^{-\lambda k}.
+\label{eq:hit}
+\end{equation}
+We train the scorer with a regularisation weight $\lambda = 0.1$ and optimize it using SGD. The results of the ablation is reported in Section~\ref{sec:ablation}.
+
+Each experiment were repeated 5 times. When the cache rejects an entry from the model, it is logged, which means that it can be used later by it for training.

@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run thesis-proof in Docker:  ./proof [options] path/to/latex-folder
+# Needs CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY.
+set -eu
+image="${THESIS_PROOF_IMAGE:-thesis-proof}"
+here=$(cd "$(dirname "$0")" && pwd)
+[ $# -gt 0 ] || { echo "Usage: ./proof [options] <latex folder>"; exit 2; }
+for last; do :; done
+[ -d "$last" ] || { echo "The last argument must be the LaTeX folder: $last"; exit 2; }
+if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]; then
+  echo "Set CLAUDE_CODE_OAUTH_TOKEN (run: claude setup-token) or ANTHROPIC_API_KEY first."; exit 2
+fi
+docker image inspect "$image" >/dev/null 2>&1 || docker build -t "$image" "$here"
+src=$(cd "$last" && pwd)
+name=$(basename "$src")
+out="$(dirname "$src")/$name-proofread-$(date +%Y%m%d-%H%M%S)"
+mkdir "$out"
+# Drop the folder from the arguments; it is mounted read-only instead.
+n=$#; i=1
+for a; do shift; [ $i -eq $n ] || set -- "$@" "$a"; i=$((i + 1)); done
+tty=""; [ -t 1 ] && tty="-t"
+# The token is passed by name, so it never appears in the process list.
+docker run --rm -i $tty --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY -e TERM \
+  -v "$src:/work/$name:ro" -v "$out:/work/out" "$image" --out /work/out "$@" "/work/$name"
+echo "  On this machine: $out"

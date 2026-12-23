@@ -1,0 +1,7 @@
+.venv/
+run1*/
+out/
+dist/
+__pycache__/
+*-proofread-*/
+.DS_Store
