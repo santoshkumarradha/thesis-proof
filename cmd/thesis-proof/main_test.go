@@ -61,7 +61,7 @@ func TestSafeFix(t *testing.T) {
 }
 
 func TestAuthorInputIsNeverChangedAndFixesLand(t *testing.T) {
-	src, err := load("testdata", "")
+	src, err := load("../../examples/sample-thesis", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestMarkedCopyCompiles(t *testing.T) {
 	if _, err := exec.LookPath("latexmk"); err != nil {
 		t.Skip("no LaTeX here")
 	}
-	src, err := load("testdata", "")
+	src, err := load("../../examples/sample-thesis", "")
 	if err != nil {
 		t.Fatal(err)
 	}
