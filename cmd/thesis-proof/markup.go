@@ -179,7 +179,10 @@ var texEsc = map[rune]string{'\\': `\textbackslash{}`, '{': `\{`, '}': `\}`, '$'
 	'^': `\textasciicircum{}`, '~': `\textasciitilde{}`, '<': `\textless{}`, '>': `\textgreater{}`, '|': `\textbar{}`, '`': `'`,
 	'‘': "`", '’': "'", '“': "``", '”': "''", '–': "--", '—': "---", '…': "...", '→': `\ensuremath{\rightarrow}`, '×': `\ensuremath{\times}`, '≥': `\ensuremath{\ge}`, '≤': `\ensuremath{\le}`, '≠': `\ensuremath{\ne}`,
 	'≈': `\ensuremath{\approx}`, '−': "-", '\u00a0': " ", 'α': `\ensuremath{\alpha}`, 'β': `\ensuremath{\beta}`, 'γ': `\ensuremath{\gamma}`, 'δ': `\ensuremath{\delta}`, 'ε': `\ensuremath{\epsilon}`, 'θ': `\ensuremath{\theta}`,
-	'λ': `\ensuremath{\lambda}`, 'μ': `\ensuremath{\mu}`, 'π': `\ensuremath{\pi}`, 'σ': `\ensuremath{\sigma}`, 'τ': `\ensuremath{\tau}`, 'φ': `\ensuremath{\phi}`, 'Δ': `\ensuremath{\Delta}`, 'Σ': `\ensuremath{\Sigma}`, '²': "2", '±': `\ensuremath{\pm}`, '•': "-"}
+	'λ': `\ensuremath{\lambda}`, 'μ': `\ensuremath{\mu}`, 'π': `\ensuremath{\pi}`, 'σ': `\ensuremath{\sigma}`, 'τ': `\ensuremath{\tau}`, 'φ': `\ensuremath{\phi}`, 'Δ': `\ensuremath{\Delta}`, 'Σ': `\ensuremath{\Sigma}`, '²': "2", '±': `\ensuremath{\pm}`, '•': "-",
+	'ℬ': "B", 'ℰ': "E", 'ℱ': "F", 'ℋ': "H", 'ℐ': "I", 'ℒ': "L", 'ℳ': "M", 'ℛ': "R", 'ℝ': "R", 'ℕ': "N", '𝟙': "1", 'ℓ': "l",
+	'ρ': `\ensuremath{\rho}`, 'η': `\ensuremath{\eta}`, 'ω': `\ensuremath{\omega}`, 'Φ': `\ensuremath{\Phi}`, 'Ω': `\ensuremath{\Omega}`,
+	'∈': `\ensuremath{\in}`, '∞': `\ensuremath{\infty}`, '∘': `\ensuremath{\circ}`, '⇒': `\ensuremath{\Rightarrow}`, '√': "sqrt ", '₀': "0", '₁': "1", '₂': "2", '‑': "-"}
 
 // esc makes arbitrary text safe to typeset with any LaTeX engine.
 func esc(s string) string {
@@ -196,6 +199,8 @@ func esc(s string) string {
 			b.WriteString(e)
 		} else if r < 128 || (r >= 'À' && r <= 'ſ' && r != '÷') {
 			b.WriteRune(r)
+		} else if r >= 0x1D400 && r <= 0x1D6A3 { // styled maths letters: print the plain letter
+			b.WriteByte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[(r-0x1D400)%52])
 		} else {
 			b.WriteByte('?')
 		}
@@ -217,12 +222,16 @@ const markupPreamble = `
 \definecolor{PRshould}{RGB}{176,98,0}
 \definecolor{PRcould}{RGB}{96,96,104}
 \definecolor{PRnew}{RGB}{0,84,180}
+\definecolor{PRok}{RGB}{20,122,70}
+\newcommand{\PRclaim}[5]{\par\vskip 5pt\noindent\begin{minipage}[t]{0.17\linewidth}\footnotesize\sffamily\bfseries
+  \raisebox{0.15ex}{\color{#1}\rule{5pt}{5pt}}\enspace\textcolor{#1}{#2}\end{minipage}\hfill
+  \begin{minipage}[t]{0.81\linewidth}\footnotesize\sffamily\raggedright{\bfseries #3}\par #4\par{\scriptsize\color{PRcould}#5\par}\end{minipage}\par}
 \newcommand{\PRdel}[1]{\leavevmode{\color{PRmust}\sout{#1}}}
 \newcommand{\PRins}[1]{\leavevmode{\color{PRnew}#1}}
 \newcommand{\PRtag}[2]{\label{PR:#2}\textsuperscript{\normalfont\sffamily\bfseries\color{#1}\PRlink{PRd:#2}{#2}}}
 \newcommand{\PRrule}[2]{\par\noindent{\color{#1}\vrule width 1.4pt}\hspace{7pt}%
   \parbox{\dimexpr\linewidth-9pt\relax}{\normalfont\footnotesize\sffamily\raggedright #2}\par}
-\newcommand{\PRnote}[3]{\par\nobreak\vskip 3pt\PRrule{#1}{{\bfseries\color{#1}\PRlink{PRd:#2}{#2}}\enspace #3}\vskip 3pt}
+\newcommand{\PRnote}[3]{\par\nobreak\vskip 2pt\PRrule{#1}{{\bfseries\color{#1}\PRlink{PRd:#2}{#2}}\enspace #3}\vskip 4pt}
 \newcommand{\PRdetail}[5]{\par\vskip 7pt\PRrule{#1}{\PRtarget{PRd:#2}{\bfseries\color{#1}#2\enspace #3}\hfill{\color{PRcould}#4}\\[1pt]#5}}
 `
 
@@ -253,11 +262,24 @@ var (
 	rePlainEsc = regexp.MustCompile(`\\([%&#_$])`)
 )
 
+var greek = map[string]string{"alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε", "theta": "θ",
+	"lambda": "λ", "mu": "μ", "pi": "π", "sigma": "σ", "tau": "τ", "phi": "φ", "Delta": "Δ", "Sigma": "Σ", "times": "×", "leq": "≤", "le": "≤",
+	"geq": "≥", "ge": "≥", "neq": "≠", "approx": "≈", "pm": "±", "to": "→", "rightarrow": "→", "ldots": "…", "dots": "…"}
+
+var reGreek = func() *regexp.Regexp {
+	var names []string
+	for k := range greek {
+		names = append(names, k)
+	}
+	return regexp.MustCompile(`\\(?:` + strings.Join(names, "|") + `)\b`)
+}()
+
 // plain turns a source excerpt into something pleasant to read in a note.
 func plain(s string) string {
 	for range 3 {
 		s = rePlainCmd.ReplaceAllString(s, "$1")
 	}
+	s = reGreek.ReplaceAllStringFunc(s, func(m string) string { return greek[m[1:]] })
 	s = rePlainRef.ReplaceAllString(s, " [$1]")
 	s = strings.NewReplacer("``", "“", "''", "”", "---", "—", "--", "–", "~", " ", `\,`, " ").Replace(s)
 	s = strings.ReplaceAll(strings.ReplaceAll(s, `\$`, "\x00"), "$", "")
@@ -317,7 +339,7 @@ func markFile(clean, orig string, fs []*Finding, figs []*Figure, inlineOK bool) 
 				}
 				s = strings.Join(parts, " ")
 			}
-			ins = append(ins, insert{f.A, 3, f.B, s})
+			ins = append(ins, insert{f.A, 4, f.B, s})
 			taken = append(taken, [2]int{f.A, f.B})
 			continue
 		}
@@ -328,21 +350,21 @@ func markFile(clean, orig string, fs []*Finding, figs []*Figure, inlineOK bool) 
 		note := esc(f.Title)
 		switch {
 		case can:
-			ins = append(ins, insert{f.A, 2, 0, `\leavevmode{\color{` + color + `}`}, insert{f.B, 0, 0, fmt.Sprintf(`}\PRtag{%s}{%d}`, color, f.N)})
+			ins = append(ins, insert{f.A, 3, 0, `\leavevmode{\color{` + color + `}`}, insert{f.B, 0, 0, fmt.Sprintf(`}\PRtag{%s}{%d}`, color, f.N)})
 			taken = append(taken, [2]int{f.A, f.B})
-		case inlineOK && inline[f.B] && free(f.B-1, f.B+1):
+		case inlineOK && inline[f.B] && !reBlocky.MatchString(src) && free(f.B-1, f.B+1):
 			ins = append(ins, insert{f.B, 1, 0, fmt.Sprintf(`\PRtag{%s}{%d}`, color, f.N)})
 		default:
 			// Captions, headings and tables cannot carry a number, so say what the note is about.
 			note = "{\\itshape " + esc(clip(plain(f.Quote), 60)) + "}: " + note
 		}
 		if at := noteAt(f.B); at >= 0 {
-			ins = append(ins, insert{at, 1, 0, fmt.Sprintf("\n\\PRnote{%s}{%d}{%s}\n", color, f.N, note)})
+			ins = append(ins, insert{at, 2, 0, fmt.Sprintf("\n\\PRnote{%s}{%d}{%s}\n", color, f.N, note)})
 		}
 	}
 	for _, g := range figs {
 		if at := noteAt(g.B); at >= 0 {
-			ins = append(ins, insert{at, 1, 0, fmt.Sprintf("\n\\PRnote{PRnew}{F%d}{Suggested figure: %s (shown at the back)}\n", g.N, esc(g.Title))})
+			ins = append(ins, insert{at, 2, 0, fmt.Sprintf("\n\\PRnote{PRnew}{F%d}{Suggested figure: %s (shown at the back)}\n", g.N, esc(g.Title))})
 		}
 	}
 	sort.SliceStable(ins, func(i, j int) bool {
@@ -371,6 +393,13 @@ func frontPage(r *Result) string {
 	b.WriteString("\n{\\normalfont\\thispagestyle{empty}\\setlength{\\parindent}{0pt}\\setlength{\\parskip}{0pt}\\sffamily\\raggedright\n{\\Large\\bfseries Proofreading copy}\\par\\vskip 10pt\n")
 	fmt.Fprintf(&b, "{\\color{PRmust}\\bfseries %d} to fix\\quad{\\color{PRshould}\\bfseries %d} to consider\\quad{\\color{PRcould}\\bfseries %d} minor\\quad%d to judge\\quad{\\color{PRnew}\\bfseries %d} corrected\\par\n", n["must"], n["should"], n["could"], n["judge"], n["fixed"])
 	b.WriteString("\\vskip 16pt{\\bfseries How to read this copy}\\par\\vskip 4pt{\\small\\PRdel{removed} \\PRins{added}: a correction already made\\par\\vskip 2pt{\\color{PRmust}Red text}: fix this\\quad{\\color{PRshould}Amber text}: consider this\\par\\vskip 2pt A short note follows the paragraph. The same number at the back gives the full explanation.\\par}\n")
+	if n := claimCounts(r.Claims); len(r.Claims) > 0 {
+		fmt.Fprintf(&b, "\\vskip 16pt{\\bfseries Main claims}\\par\\vskip 4pt{\\small Of %d main claims, {\\color{PRok}\\bfseries %d} are supported as worded, {\\color{PRshould}\\bfseries %d} partly and {\\color{PRmust}\\bfseries %d} not at all.", len(r.Claims), n["supported"], n["partly"], n["unsupported"])
+		if n["unchecked"] > 0 {
+			fmt.Fprintf(&b, " %d could not be checked.", n["unchecked"])
+		}
+		b.WriteString(" The map is at the back.\\par}\n")
+	}
 	if len(r.Priorities) > 0 {
 		b.WriteString("\\vskip 16pt{\\bfseries Start here}\\par\n")
 		for _, p := range r.Priorities {
@@ -397,6 +426,19 @@ func backPages(r *Result, src *Source) string {
 		for _, g := range r.Figures {
 			fmt.Fprintf(&b, "\\vskip 14pt\\begin{minipage}{\\linewidth}\\PRtarget{PRd:F%d}{\\bfseries\\color{PRnew}F%d\\enspace %s}\\par\\vskip 6pt{\\centering\\includegraphics[width=0.92\\linewidth,height=0.38\\textheight,keepaspectratio]{proof-figure-%d.pdf}\\par}\\vskip 5pt{\\footnotesize %s\\par\\vskip 2pt{\\color{PRcould}For %s, line %d. %s}\\par}\\end{minipage}\\par\n",
 				g.N, g.N, esc(g.Title), g.N, esc(g.Caption), esc(g.File), g.Line, esc(g.Why))
+		}
+		b.WriteString("\\clearpage\n")
+	}
+	if len(r.Claims) > 0 {
+		b.WriteString("{\\Large\\bfseries Where your main claims are supported}\\par\\vskip 4pt{\\small Each claim was traced to the strongest evidence inside the thesis.\\par}\\vskip 6pt\n")
+		look := map[string][2]string{"supported": {"PRok", "Supported"}, "partly": {"PRshould", "Partly"}, "unsupported": {"PRmust", "No evidence"}, "unchecked": {"PRcould", "Not checked"}}
+		for _, c := range r.Claims {
+			ev := "no evidence found in the thesis"
+			if c.EvFile != "" {
+				ev = fmt.Sprintf("evidence: %s, line %d", c.EvFile, c.EvLine)
+			}
+			l := look[c.Status]
+			fmt.Fprintf(&b, "\\PRclaim{%s}{%s}{%s}{%s}{%s, line %d; %s}\n", l[0], l[1], esc(plain(c.Claim)), esc(plain(c.Note)), esc(c.File), c.Line, esc(ev))
 		}
 		b.WriteString("\\clearpage\n")
 	}

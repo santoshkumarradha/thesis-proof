@@ -7,10 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,24 +28,48 @@ var (
 	skipOnCopy = regexp.MustCompile(`\.(?:aux|log|fls|fdb_latexmk|synctex\.gz|blg|toc|lof|lot|out|bcf|run\.xml)$`)
 )
 
-// runTeX runs a LaTeX tool with a time limit. The thesis is untrusted code, so it does not see
-// credentials, and the whole process group is killed on timeout.
-func runTeX(ctx context.Context, limit time.Duration, dir, openin, name string, args ...string) ([]byte, error) {
+// runTeX runs a LaTeX tool in root/sub with a time limit. The thesis is untrusted code, so the tool
+// never sees credentials, and everything it started is killed on timeout. When THESIS_PROOF_IMAGE is
+// set, LaTeX runs in that container, without network and seeing only root.
+func runTeX(ctx context.Context, limit time.Duration, root, sub, openin, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = dir
-	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "ANTHROPIC_") && !strings.HasPrefix(e, "CLAUDE") {
-			cmd.Env = append(cmd.Env, e)
+	tex := []string{"openin_any=" + openin, "openout_any=p", "max_print_line=1000"}
+	var cmd *exec.Cmd
+	if image := os.Getenv(envImage); image != "" {
+		box := fmt.Sprintf("thesis-proof-%d-%d", os.Getpid(), boxes.Add(1))
+		run := []string{"run", "--rm", "--init", "--name", box, "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+			"-v", root + ":/w", "-w", path.Join("/w", filepath.ToSlash(sub)), "-e", "HOME=/tmp", "--entrypoint", name}
+		if uid := os.Getuid(); uid >= 0 {
+			run = append(run, "--user", fmt.Sprintf("%d:%d", uid, os.Getgid()))
 		}
+		for _, e := range tex {
+			run = append(run, "-e", e)
+		}
+		cmd = exec.CommandContext(ctx, "docker", append(append(run, image), args...)...)
+		cmd.Env = os.Environ()
+		cmd.Cancel = func() error {
+			exec.Command("docker", "kill", box).Run() // stopping the client alone would leave the container running
+			return cmd.Process.Kill()
+		}
+	} else {
+		cmd = exec.CommandContext(ctx, name, args...)
+		cmd.Dir = filepath.Join(root, sub)
+		for _, e := range os.Environ() {
+			if !strings.HasPrefix(e, "ANTHROPIC_") && !strings.HasPrefix(e, "CLAUDE") {
+				cmd.Env = append(cmd.Env, e)
+			}
+		}
+		cmd.Env = append(cmd.Env, tex...)
+		killWholeGroup(cmd)
 	}
-	cmd.Env = append(cmd.Env, "openin_any="+openin, "openout_any=p", "max_print_line=1000")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 	return cmd.CombinedOutput()
 }
+
+const envImage = "THESIS_PROOF_IMAGE"
+
+var boxes atomic.Int64
 
 func firstError(log string) string { return clip(reTeXErr.FindString(log), 400) }
 
@@ -162,7 +187,7 @@ func compile(ctx context.Context, src *Source, files, extra map[string]string, d
 	if filepath.Dir(main) != "." {
 		openin = "r" // a main file in a subfolder may legitimately read ../
 	}
-	outb, runErr := runTeX(ctx, 10*time.Minute, work, openin, "latexmk", "-norc", engine, "-bibtex-cond", "-f", "-interaction=nonstopmode", "-no-shell-escape", name)
+	outb, runErr := runTeX(ctx, 10*time.Minute, dir, filepath.Dir(main), openin, "latexmk", "-norc", engine, "-bibtex-cond", "-f", "-interaction=nonstopmode", "-no-shell-escape", name)
 	stem := strings.TrimSuffix(name, filepath.Ext(name))
 	log, err := os.ReadFile(filepath.Join(work, stem+".log"))
 	if err != nil {
@@ -251,7 +276,7 @@ func writeOutputs(ctx context.Context, src *Source, r *Result, fixed map[string]
 
 func writeReport(src *Source, r *Result, out string) error {
 	j, _ := json.MarshalIndent(M{"findings": r.Findings, "rejected": r.Refuted, "merged": r.Merged, "not_in_source": r.Ungrounded,
-		"figures": r.Figures, "incomplete": r.Failures, "warnings": r.Warnings}, "", "  ")
+		"start_here": r.Priorities, "claims": r.Claims, "figures": r.Figures, "incomplete": r.Failures, "warnings": r.Warnings}, "", "  ")
 	if err := os.WriteFile(filepath.Join(out, "findings.json"), j, 0o644); err != nil {
 		return err
 	}
@@ -273,6 +298,17 @@ func report(src *Source, r *Result) string {
 		ps = append(ps, fmt.Sprintf("**%s** (note %d): %s", p.F.Title, p.F.N, p.Why))
 	}
 	bullets("Start here", ps)
+	if len(r.Claims) > 0 {
+		b.WriteString("\n## Where your main claims are supported\n\n| Claim | Status | Best evidence | Note |\n|---|---|---|---|\n")
+		cell := func(s string) string { return strings.ReplaceAll(strings.Join(strings.Fields(s), " "), "|", "\\|") }
+		for _, c := range r.Claims {
+			ev := "none found"
+			if c.EvFile != "" {
+				ev = fmt.Sprintf("%s:%d", c.EvFile, c.EvLine)
+			}
+			fmt.Fprintf(&b, "| %s (%s:%d) | %s | %s | %s |\n", cell(c.Claim), c.File, c.Line, c.Status, ev, cell(c.Note))
+		}
+	}
 	b.WriteString("\n## Notes\n")
 	for _, f := range r.Findings {
 		if f.Applied {
@@ -295,7 +331,7 @@ func report(src *Source, r *Result) string {
 	}
 	bullets("Folded into another note about the same issue", brief(r.Merged))
 	bullets("Dropped because the quoted text is not in your thesis", brief(r.Ungrounded))
-	b.WriteString("\n## Not checked\n\n- Whether cited sources exist or support the claims made about them\n- Data, code and proofs beyond what the text itself shows\n- The content of image files\n")
+	b.WriteString("\n## Not checked\n\n- Whether cited sources exist or support the claims made about them\n- Your raw data and code. Tables, plots and proofs were checked only against the text\n")
 	fmt.Fprintf(&b, "\n_%d Claude Code jobs, about $%.2f. %d repeated findings merged, %d dropped because their quote was not in the source._\n", r.Jobs, r.Cost, len(r.Merged), len(r.Ungrounded))
 	return b.String()
 }

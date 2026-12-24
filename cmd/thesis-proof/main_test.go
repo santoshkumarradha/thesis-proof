@@ -208,15 +208,26 @@ func TestRepeatsAreFolded(t *testing.T) {
 	}
 }
 
+func TestExhibitsAreAllFound(t *testing.T) {
+	src, err := load("../../examples/sample-thesis", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	xs := src.exhibits()
+	if len(xs) != 1 || xs[0].kind != "table" || xs[0].line != 4 || !strings.Contains(xs[0].text, "Speech & 200 & 150") {
+		t.Errorf("%+v", xs)
+	}
+}
+
 func TestTeXSeesNoCredentials(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "secret")
 	t.Setenv("ANTHROPIC_API_KEY", "secret")
-	out, err := runTeX(t.Context(), 5*time.Second, t.TempDir(), "p", "env")
+	out, err := runTeX(t.Context(), 5*time.Second, t.TempDir(), ".", "p", "env")
 	if err != nil || strings.Contains(string(out), "secret") {
 		t.Error("credentials reached a LaTeX process")
 	}
 	start := time.Now()
-	if _, err := runTeX(t.Context(), 300*time.Millisecond, t.TempDir(), "p", "sh", "-c", "sleep 30 & sleep 30"); err == nil || time.Since(start) > 4*time.Second {
+	if _, err := runTeX(t.Context(), 300*time.Millisecond, t.TempDir(), ".", "p", "sh", "-c", "sleep 30 & sleep 30"); err == nil || time.Since(start) > 4*time.Second {
 		t.Error("the time limit must stop child processes too")
 	}
 }
@@ -259,6 +270,8 @@ func TestMarkedCopyCompiles(t *testing.T) {
 	for i, f := range r.Findings {
 		f.N = i + 1
 	}
+	r.Claims = []*Claim{{Claim: "It is 42% faster", File: "main.tex", Status: "partly", Note: "λ & 28%", EvFile: "chapters/results.tex", EvLine: 9},
+		{Claim: "Saves energy", File: "main.tex", Status: "unsupported", Note: "Nothing measured."}, {Claim: "x", Status: "supported"}, {Claim: "y", Status: "unchecked"}}
 	r.Priorities = []Priority{{r.Findings[0], "It is the headline."}}
 	dest := filepath.Join(t.TempDir(), "m.pdf")
 	b := compile(t.Context(), src, markAll(src, r, true), nil, dest)

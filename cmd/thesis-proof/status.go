@@ -12,12 +12,13 @@ import (
 const (
 	stageRead    = "Reading each section"
 	stageWhole   = "Reading as an examiner"
+	stageData    = "Checking data and evidence"
 	stageFigures = "Designing figures"
 	stageCheck   = "Double-checking findings"
 	stageBuild   = "Building your PDFs"
 )
 
-var stages = []string{stageRead, stageWhole, stageFigures, stageCheck, stageBuild}
+var stages = []string{stageRead, stageWhole, stageData, stageFigures, stageCheck, stageBuild}
 
 // Status is a small live display. On a terminal it redraws in place; elsewhere it prints a line per finished stage.
 type Status struct {

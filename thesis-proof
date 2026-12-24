@@ -1,0 +1,45 @@
+#!/bin/sh
+# Proofread a LaTeX thesis on macOS or Linux:  ./thesis-proof [options] path/to/latex-folder
+set -eu
+image=thesis-proof
+here=$(cd "$(dirname "$0")" && pwd)
+say() { echo "$*" >&2; exit 2; }
+
+[ $# -gt 0 ] || say "Usage: ./thesis-proof [options] <latex folder>"
+dry=""
+for last; do [ "$last" = "--dry-run" ] && dry=1; done
+[ -d "$last" ] || say "The last argument must be your LaTeX folder: $last"
+docker info >/dev/null 2>&1 || say "Docker is not running. Start it, or install it from https://docs.docker.com/get-docker/"
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  echo "Setting up. This happens once and takes a few minutes."
+  docker build -q -t "$image" "$here" >/dev/null
+fi
+
+# With Claude Code signed in on this computer, use it directly; only LaTeX runs in the container.
+if [ -n "$dry" ] || { [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] && command -v claude >/dev/null 2>&1 && command claude auth status >/dev/null 2>&1; }; then
+  case "$(uname -m)" in arm64 | aarch64) arch=arm64 ;; *) arch=amd64 ;; esac
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  # Kept in the home folder, which every Docker setup can share with containers.
+  cache="$HOME/.cache/thesis-proof"
+  mkdir -p "$cache/tmp"
+  docker run --rm --entrypoint cat "$image" "/native/$os-$arch" >"$cache/program.$$"
+  chmod +x "$cache/program.$$" && mv "$cache/program.$$" "$cache/thesis-proof"
+  TMPDIR="$cache/tmp" THESIS_PROOF_IMAGE="$image" exec "$cache/thesis-proof" "$@"
+fi
+
+[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] ||
+  say "Sign in to Claude Code first (run: claude), or set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY."
+
+# Otherwise everything, Claude Code included, runs in the container.
+src=$(cd "$last" && pwd)
+name=$(basename "$src")
+out="$src-proofread-$(date +%Y%m%d-%H%M%S)"
+n=$#; i=1
+for a; do shift; [ "$i" -eq "$n" ] || set -- "$@" "$a"; i=$((i + 1)); done
+mkdir "$out"
+tty=""; [ -t 0 ] && [ -t 1 ] && tty="-it"
+# Tokens are passed by name, so they never appear in the process list.
+docker run --rm --init $tty --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY -e TERM -e THESIS_PROOF_SHOW="$out" \
+  -v "$src:/thesis/$name:ro" -v "$out:/results" "$image" --out /results "$@" "/thesis/$name" ||
+  { code=$?; rmdir "$out" 2>/dev/null || true; exit $code; }

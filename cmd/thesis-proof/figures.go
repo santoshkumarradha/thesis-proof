@@ -138,11 +138,11 @@ Colours ink, accent, soft and line exist already, as do the libraries arrows.met
 		}
 		tex := figureHead + d.TikZ + "\n\\end{document}\n"
 		os.WriteFile(filepath.Join(dir, "figure.tex"), []byte(tex), 0o600)
-		if log, err := runTeX(ctx, time.Minute, dir, "p", "pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "figure.tex"); err != nil {
+		if log, err := runTeX(ctx, time.Minute, dir, ".", "p", "pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "figure.tex"); err != nil {
 			feedback = "\nYour last attempt did not compile:\n" + d.TikZ + "\n\nError:\n" + firstError(string(log))
 			continue
 		}
-		if _, err := runTeX(ctx, time.Minute, dir, "p", "pdftoppm", "-r", "130", "-png", "-singlefile", "figure.pdf", "figure"); err != nil {
+		if _, err := runTeX(ctx, time.Minute, dir, ".", "p", "pdftoppm", "-r", "130", "-png", "-singlefile", "figure.pdf", "figure"); err != nil {
 			r.c.fail(fmt.Sprintf("figure %d", id), "could not render it for inspection: "+err.Error())
 			return false
 		}

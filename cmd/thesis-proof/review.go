@@ -38,14 +38,15 @@ func (f *Finding) InText() bool {
 }
 
 type Priority struct {
-	F   *Finding
-	Why string
+	F   *Finding `json:"finding"`
+	Why string   `json:"why"`
 }
 
 type Result struct {
 	Findings   []*Finding
 	Refuted    []*Finding
 	Figures    []*Figure
+	Claims     []*Claim
 	Priorities []Priority
 	Failures   []string
 	Warnings   []string
@@ -90,6 +91,8 @@ Ignore spelling and grammar. The excerpt may start or end mid-section, so do not
 var wholePasses = []pass{
 	{"argument", `Read the whole thesis as a demanding but fair examiner. Trace each research question and claimed contribution from the introduction through the results to the conclusion.
 Report unanswered questions, claims stronger than their evidence, contradictions, causal language on correlational evidence, and important limitations left unstated.`},
+	{"methods", `Review the research design and statistics as a methods specialist. For each study or experiment: is it described well enough to repeat, is the comparison fair (same data, budget, tuning and baselines), do sample sizes, seeds, uncertainty and tests support what is concluded, could leakage, selection or confounding explain the result, and are results generalised beyond what was tested?
+Report only problems visible in the text, and check appendices and other chapters before calling something missing.`},
 	{"numbers", `Check quantitative statements across the thesis against tables, captions, equations and one another. Recompute percentages, differences, averages and counts.
 Report only real mismatches, allow for rounding, and show the arithmetic.`},
 	{"consistency", `Find inconsistencies across chapters: one concept under several names, one symbol with conflicting meanings within a chapter, acronyms never defined, conflicting descriptions of the same method or dataset, a term spelled or hyphenated in different ways.
@@ -180,17 +183,21 @@ func (r *reviewer) run(ctx context.Context, stage, name string, p pass, body str
 	}
 	ok := r.c.ask(ctx, name, p.task+"\n"+rules+body, whole, findingsSchema, &out)
 	if ok {
-		r.mu.Lock()
-		for _, f := range out.Findings {
-			f.Pass, f.Applied, f.Verdict, f.Reason, f.N = p.name, false, "", "", 0
-			r.raw = append(r.raw, f)
-		}
-		r.mu.Unlock()
-		for _, f := range out.Findings {
-			r.st.found(f)
-		}
+		r.add(p.name, out.Findings)
 	}
 	r.st.step(stage, ok)
+}
+
+func (r *reviewer) add(pass string, fs []*Finding) {
+	r.mu.Lock()
+	for _, f := range fs {
+		f.Pass, f.Applied, f.Verdict, f.Reason, f.N = pass, false, "", "", 0
+		r.raw = append(r.raw, f)
+	}
+	r.mu.Unlock()
+	for _, f := range fs {
+		r.st.found(f)
+	}
 }
 
 // ground keeps findings whose quote really is in the source and drops exact repeats.
@@ -281,7 +288,7 @@ Then try hard to refute each group by checking the whole thesis, including other
 - "refuted": the thesis shows the point is wrong, already handled elsewhere, a misreading, or normal practice in the field.
 - "confirmed": you checked the relevant passages, the point holds, and the suggestion would make the thesis better without adding anything unsupported.
 - "uncertain": a matter of taste, or it cannot be settled from the thesis.
-Set severity yourself: "must", "should" or "could". Be strict with "must".
+Set severity yourself: "must", "should" or "could". Use "must" only if the text is wrong under every reasonable reading. Look first for an innocent explanation, such as rounding, averaging, resampling, a definition elsewhere or a field convention; if one exists, the point is at most "should" and the reason must name it.
 `)
 	for i, f := range fs {
 		fmt.Fprintf(&b, "\n[%d] %s line %d (%s, %s)\n    quote: %s\n    title: %s\n    problem: %s\n    suggestion: %s\n", i, f.File, f.Line, f.Pass, f.Severity, f.Quote, f.Title, f.Problem, f.Suggestion)
@@ -401,6 +408,8 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 			})
 		}
 	}
+	var claimMap []*Claim
+	spawn(func() { claimMap = r.evidence(ctx, parts) })
 	figs := make(chan []*Figure, 1)
 	if o.Figures > 0 {
 		go func() { figs <- r.figures(ctx, o.Figures) }()
@@ -412,6 +421,7 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		return nil, err
 	}
 
+	res.Claims, res.Warnings = claimMap, src.Warnings
 	all, dropped := r.ground()
 	res.Ungrounded = dropped
 	var fixes, claims []*Finding
@@ -528,7 +538,7 @@ func (r *Result) dropRepeats() {
 			if g == f || g.File != f.File || g.A >= f.B || g.B <= f.A {
 				continue
 			}
-			if !f.Applied && g.Applied && (f.Pass == "mechanics" || f.Pass == "lint") {
+			if !f.Applied && g.Applied && (f.Pass == "mechanics" || f.Pass == "lint" || (g.A <= f.A && g.B >= f.B)) {
 				repeat = true
 			}
 			if m := reKey.FindStringSubmatch(f.Quote); f.Pass == "lint" && m != nil && g.Pass != "lint" && g.InText() &&

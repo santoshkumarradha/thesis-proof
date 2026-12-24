@@ -81,7 +81,11 @@ func run() error {
 		}
 		return nil
 	}
-	for _, tool := range []string{"latexmk", "pdflatex", "pdftoppm"} {
+	tools := []string{"latexmk", "pdflatex", "pdftoppm"}
+	if os.Getenv(envImage) != "" {
+		tools = []string{"docker"}
+	}
+	for _, tool := range tools {
 		if _, err := exec.LookPath(tool); err != nil {
 			return errors.New(tool + " is not installed. The Docker image includes everything needed")
 		}
