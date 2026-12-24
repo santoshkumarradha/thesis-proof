@@ -91,4 +91,4 @@ Set `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token` on a compute
 
 ---
 
-Built on the [AgentField](https://github.com/Agent-Field/agentfield) Go SDK. The diagram in the picture was suggested for [Evaluating and Improving the Robustness of Large Language Models to Input Sequence Variations](https://arxiv.org/abs/2610.02432) by Narek Maloyan ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+Licensed under [Apache 2.0](LICENSE). Built on the [AgentField](https://github.com/Agent-Field/agentfield) Go SDK. The diagram in the picture was suggested for [Evaluating and Improving the Robustness of Large Language Models to Input Sequence Variations](https://arxiv.org/abs/2610.02432) by Narek Maloyan ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
