@@ -13,12 +13,14 @@ const (
 	stageRead    = "Reading each section"
 	stageWhole   = "Reading as an examiner"
 	stageData    = "Checking data and evidence"
+	stageAgain   = "Looking for what was missed"
+	stageRefs    = "Looking up references"
 	stageFigures = "Designing figures"
 	stageCheck   = "Double-checking findings"
 	stageBuild   = "Building your PDFs"
 )
 
-var stages = []string{stageRead, stageWhole, stageData, stageFigures, stageCheck, stageBuild}
+var stages = []string{stageRead, stageWhole, stageData, stageAgain, stageRefs, stageFigures, stageCheck, stageBuild}
 
 // Status is a small live display. On a terminal it redraws in place; elsewhere it prints a line per finished stage.
 type Status struct {
@@ -82,7 +84,7 @@ func (s *Status) step(stage string, ok bool) {
 		if s.failed[stage] > 0 {
 			mark, note = "!", fmt.Sprintf("  %d did not finish", s.failed[stage])
 		}
-		fmt.Fprintf(s.w, "  %s %-26s %s%s\n", mark, stage, clock(time.Since(s.start)), note)
+		fmt.Fprintf(s.w, "  %s %-28s %s%s\n", mark, stage, clock(time.Since(s.start)), note)
 	}
 }
 
@@ -120,7 +122,7 @@ func (s *Status) draw() {
 			const w = 20
 			fill := d * w / t
 			spin := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[s.tick%10]
-			out = append(out, fmt.Sprintf("  %s%c%s  %-26s %s%s%s%s%s  %d/%d", blue, spin, off, g, blue, strings.Repeat("━", fill), off+dim, strings.Repeat("━", w-fill), off, d, t))
+			out = append(out, fmt.Sprintf("  %s%c%s  %-28s %s%s%s%s%s  %d/%d", blue, spin, off, g, blue, strings.Repeat("━", fill), off+dim, strings.Repeat("━", w-fill), off, d, t))
 		}
 	}
 	cost := 0.0

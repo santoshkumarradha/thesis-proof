@@ -1,8 +1,9 @@
 #!/bin/sh
 # Proofread a LaTeX thesis on macOS or Linux:  ./thesis-proof [options] path/to/latex-folder
 set -eu
-image=thesis-proof
 here=$(cd "$(dirname "$0")" && pwd)
+# Named after the source, so that an updated copy sets itself up again.
+image="thesis-proof:$(cat "$here/Dockerfile" "$here"/go.* "$here"/cmd/*/*.go | cksum | cut -d' ' -f1)"
 say() { echo "$*" >&2; exit 2; }
 
 [ $# -gt 0 ] || say "Usage: ./thesis-proof [options] <latex folder>"
@@ -35,11 +36,20 @@ src=$(cd "$last" && pwd)
 name=$(basename "$src")
 out="$src-proofread-$(date +%Y%m%d-%H%M%S)"
 n=$#; i=1
-for a; do shift; [ "$i" -eq "$n" ] || set -- "$@" "$a"; i=$((i + 1)); done
-mkdir "$out"
+data=""; prev=""
+for a; do
+  shift
+  case "$prev" in
+    --data) data=$(cd "$a" && pwd); a=/data ;;
+    --out) mkdir -p "$a"; out=$(cd "$a" && pwd); a=/results ;;
+  esac
+  [ "$i" -eq "$n" ] || set -- "$@" "$a"
+  prev=$a; i=$((i + 1))
+done
+mkdir -p "$out"
 tty=""; [ -t 0 ] && [ -t 1 ] && tty="-it"
 # Tokens are passed by name, so they never appear in the process list.
 docker run --rm --init $tty --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
   -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY -e TERM -e THESIS_PROOF_SHOW="$out" \
-  -v "$src:/thesis/$name:ro" -v "$out:/results" "$image" --out /results "$@" "/thesis/$name" ||
+  ${data:+-v "$data:/data:ro"} -v "$src:/thesis/$name:ro" -v "$out:/results" "$image" --out /results "$@" "/thesis/$name" ||
   { code=$?; rmdir "$out" 2>/dev/null || true; exit $code; }

@@ -30,10 +30,15 @@ const (
 	envShim = "THESIS_PROOF_CLAUDE"
 	envSys  = "THESIS_PROOF_SYSTEM"
 	envErr  = "THESIS_PROOF_STDERR"
+	envWeb  = "THESIS_PROOF_WEB"
 )
 
 func runShim(claude string) int {
-	args := []string{"--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--tools", "Read,Write"}
+	tools := "Read,Write"
+	if os.Getenv(envWeb) != "" {
+		tools += ",WebSearch,WebFetch"
+	}
+	args := []string{"--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--tools", tools}
 	if f := os.Getenv(envSys); f != "" {
 		args = append(args, "--system-prompt-file", f)
 	}
@@ -103,7 +108,7 @@ func newClaude(dir, doc string, o Options) (*Claude, error) {
 		return nil, err
 	}
 	c.app, err = agent.New(agent.Config{NodeID: "thesis-proof", Version: version, Logger: log.New(io.Discard, "", 0),
-		HarnessConfig: &agent.HarnessConfig{Provider: harness.ProviderClaudeCode, BinPath: self, PermissionMode: "dontAsk", MaxTurns: 20, Timeout: 1200, SchemaMaxRetries: 1}})
+		HarnessConfig: &agent.HarnessConfig{Provider: harness.ProviderClaudeCode, BinPath: self, PermissionMode: "dontAsk", MaxTurns: 40, Timeout: 1200, SchemaMaxRetries: 1}})
 	return c, err
 }
 
@@ -113,6 +118,16 @@ var errAuth = errors.New("Claude Code is not signed in. Set CLAUDE_CODE_OAUTH_TO
 
 // ask runs one job. A failure is recorded and reported, never fatal, except for sign-in problems.
 func (c *Claude) ask(ctx context.Context, name, prompt string, whole bool, schema map[string]any, dest any) bool {
+	return c.job(ctx, name, prompt, whole, false, schema, dest)
+}
+
+// askWeb runs one job that may search the web. It works in a folder of its own and never sees the thesis,
+// so nothing on a web page can reach the author's text.
+func (c *Claude) askWeb(ctx context.Context, name, prompt string, schema map[string]any, dest any) bool {
+	return c.job(ctx, name, prompt, false, true, schema, dest)
+}
+
+func (c *Claude) job(ctx context.Context, name, prompt string, whole, web bool, schema map[string]any, dest any) bool {
 	gate, model, sys := c.fastGate, c.fast, c.briefFile
 	if whole {
 		gate, model, sys = c.deepGate, c.deep, c.thesisFile
@@ -147,8 +162,17 @@ func (c *Claude) ask(ctx context.Context, name, prompt string, whole bool, schem
 		return false
 	}
 	errFile := filepath.Join(c.dir, fmt.Sprintf("stderr-%d.txt", id))
-	r, err := c.app.Harness(ctx, prompt, schema, dest, harness.Options{Model: model, Cwd: c.dir, ProjectDir: c.dir,
-		Tools: []string{"Read(./**)", "Edit(./**)"}, Env: map[string]string{envShim: c.bin, envSys: sys, envErr: errFile, "CLAUDE_CODE_SIMPLE": ""}})
+	dir, tools := c.dir, []string{"Read(./**)", "Edit(./**)"}
+	env := map[string]string{envShim: c.bin, envSys: sys, envErr: errFile, "CLAUDE_CODE_SIMPLE": ""}
+	if web {
+		dir = filepath.Join(c.dir, fmt.Sprintf("web-%d", id))
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			c.fail(name, err.Error())
+			return false
+		}
+		tools, env[envWeb] = append(tools, "WebSearch", "WebFetch"), "1"
+	}
+	r, err := c.app.Harness(ctx, prompt, schema, dest, harness.Options{Model: model, Cwd: dir, ProjectDir: dir, Tools: tools, Env: env})
 	if ctx.Err() != nil {
 		return false
 	}

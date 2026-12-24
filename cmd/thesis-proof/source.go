@@ -241,9 +241,11 @@ func load(root, main string) (*Source, error) {
 	entries := []string{}
 	for _, b := range bbls {
 		entries = append(entries, read(b))
+		parseBbl(read(b), s.Bib)
 	}
 	for _, t := range s.Clean {
 		entries = append(entries, t)
+		parseBbl(t, s.Bib)
 	}
 	for _, t := range entries {
 		for _, m := range reBblKey.FindAllStringSubmatch(t, -1) {
@@ -270,7 +272,7 @@ func load(root, main string) (*Source, error) {
 	return s, nil
 }
 
-var reBibField = regexp.MustCompile(`(?is)\b(title|year|date|journal|booktitle|author)\s*=\s*[{"]((?:[^{}"]|\{[^{}]*\})*)[}"]`)
+var reBibField = regexp.MustCompile(`(?is)\b(title|year|date|journal|booktitle|author|doi|eprint|url)\s*=\s*[{"]((?:[^{}"]|\{[^{}]*\})*)[}"]`)
 
 func parseBib(t string, out map[string]string) {
 	idx := reBibEntry.FindAllStringSubmatchIndex(t, -1)

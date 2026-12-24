@@ -21,6 +21,8 @@ type Options struct {
 	Main, Out, Fast, Deep string
 	Concurrency, Figures  int
 	MaxUSD                float64
+	Offline               bool
+	Data                  string
 }
 
 func main() {
@@ -43,6 +45,8 @@ func run() error {
 	fl.IntVar(&o.Concurrency, "concurrency", 10, "jobs at once for each of the two models")
 	fl.IntVar(&o.Figures, "figures", 3, "most figures to suggest; 0 turns this off")
 	fl.Float64Var(&o.MaxUSD, "max-usd", 60, "start no new jobs past this cost")
+	fl.StringVar(&o.Data, "data", "", "folder with your raw data and code, to check the thesis against")
+	fl.BoolVar(&o.Offline, "offline", false, "do not look up cited sources on the web")
 	dry := fl.Bool("dry-run", false, "show the plan and the free checks only")
 	ver := fl.Bool("version", false, "print the version")
 	fl.Usage = func() {
@@ -88,6 +92,11 @@ func run() error {
 	for _, tool := range tools {
 		if _, err := exec.LookPath(tool); err != nil {
 			return errors.New(tool + " is not installed. The Docker image includes everything needed")
+		}
+	}
+	if o.Data != "" {
+		if fi, err := os.Stat(o.Data); err != nil || !fi.IsDir() {
+			return errors.New("the data folder does not exist: " + o.Data)
 		}
 	}
 	if o.Out == "" {

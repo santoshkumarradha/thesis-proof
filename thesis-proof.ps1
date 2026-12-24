@@ -1,6 +1,8 @@
 # Proofread a LaTeX thesis on Windows:  .\thesis-proof.ps1 [options] path\to\latex-folder
 $ErrorActionPreference = 'Stop'
-$image = 'thesis-proof'
+# Named after the source, so that an updated copy sets itself up again.
+$files = @("$PSScriptRoot\Dockerfile", "$PSScriptRoot\go.mod", "$PSScriptRoot\go.sum") + (Get-ChildItem "$PSScriptRoot\cmd\*\*.go" | Sort-Object Name).FullName
+$image = 'thesis-proof:' + (Get-FileHash -Algorithm SHA256 -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes((($files | Get-FileHash).Hash -join ''))))).Hash.Substring(0, 12).ToLower()
 function Stop-With($text) { Write-Host $text; exit 2 }
 
 if ($args.Count -eq 0) { Stop-With 'Usage: .\thesis-proof.ps1 [options] <latex folder>' }
@@ -26,8 +28,11 @@ if ($token -and -not ($args -contains '--dry-run')) {
   $out = "$src-proofread-$(Get-Date -Format yyyyMMdd-HHmmss)"
   New-Item -ItemType Directory $out | Out-Null
   $options = @($args | Select-Object -SkipLast 1)
+  $mounts = @()
+  $i = [array]::IndexOf($options, '--data')
+  if ($i -ge 0) { $mounts = @('-v', "$((Resolve-Path $options[$i + 1]).Path):/data:ro"); $options[$i + 1] = '/data' }
   docker run --rm --init -it --cap-drop ALL --security-opt no-new-privileges -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY `
-    -e "THESIS_PROOF_SHOW=$out" -v "${src}:/thesis/${name}:ro" -v "${out}:/results" $image --out /results @options "/thesis/$name"
+    -e "THESIS_PROOF_SHOW=$out" @mounts -v "${src}:/thesis/${name}:ro" -v "${out}:/results" $image --out /results @options "/thesis/$name"
   exit $LASTEXITCODE
 }
 

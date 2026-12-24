@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -219,6 +222,50 @@ func TestExhibitsAreAllFound(t *testing.T) {
 	}
 }
 
+func TestReferencesAreCompared(t *testing.T) {
+	bib := map[string]string{}
+	parseBbl(`\begin{thebibliography}{9}
+\bibitem[M\"uller et~al.(2017)M\"uller]{good}
+J\"org M\"uller. \newblock Towards {Deep} learning models. \newblock \emph{X}, 2017. \newblock \url{https://arxiv.org/abs/1706.06083}.
+\bibitem{swapped} A. Smith. \newblock Caching at the edge, 2020. doi: 10.1000/other.
+\bibitem{gone} A. Smith. \newblock Quantum caching for beginners, 2020. doi: 10.1000/none.
+\bibitem{authors} Z. Nobody. \newblock Towards deep learning models. arXiv:1706.06083
+\bibitem{book} Knuth. \newblock The art of something obscure, Press, 1968.
+\bibitem{down} Someone. \newblock Anything at all about a broken registry. doi: 10.1000/down.
+\end{thebibliography}`, bib)
+	if len(bib) != 6 || !strings.Contains(bib["good"], "Jorg Muller. Towards Deep learning models.") {
+		t.Fatalf("%q", bib)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		switch {
+		case strings.Contains(q.URL.Path, "1706.06083"):
+			fmt.Fprint(w, `{"title":"Towards Deep Learning Models","author":[{"family":"Müller"}]}`)
+		case strings.HasSuffix(q.URL.Path, "/other"):
+			fmt.Fprint(w, `{"title":"Migration patterns of arctic terns","author":[{"family":"Smith"}]}`)
+		case strings.HasSuffix(q.URL.Path, "/works"):
+			fmt.Fprint(w, `{"message":{"items":[{"title":["The art of computer programming"],"author":[{"family":"Knuth"}]}]}}`)
+		case strings.HasSuffix(q.URL.Path, "/down"):
+			w.WriteHeader(503)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	l := &library{client: srv.Client(), doi: srv.URL + "/", search: srv.URL + "/works", gap: time.Millisecond}
+	for key, want := range map[string]string{"good": "exists", "swapped": "wrong-id", "gone": "no-such-id", "authors": "differs", "book": "not-found", "down": "not-found"} {
+		x := &Reference{Key: key, Entry: bib[key]}
+		l.check(t.Context(), x)
+		if x.Status != want {
+			t.Errorf("%s: %+v, want %s", key, x, want)
+		}
+	}
+	srv.Close()
+	x := &Reference{Entry: bib["book"]}
+	if l.check(t.Context(), x); x.Status != "unchecked" {
+		t.Errorf("an unreachable registry must not count against a reference: %+v", x)
+	}
+}
+
 func TestTeXSeesNoCredentials(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "secret")
 	t.Setenv("ANTHROPIC_API_KEY", "secret")
@@ -266,20 +313,91 @@ func TestMarkedCopyCompiles(t *testing.T) {
 		mk("chapters/results.tex", "Median latency for four workloads.", "", "must", "confirmed"),
 		mk("chapters/results.tex", "Users of AdaCache returned more often", "", "should", "confirmed"),
 		mk("chapters/results.tex", "although users chose", "", "should", "uncertain"),
+		mk("chapters/results.tex", "Speech & 200 & 150", "", "must", "confirmed"),
+		mk("chapters/results.tex", "This improves on LRU, as argued by \\cite{jones2019}", "", "should", "confirmed"),
+		mk("chapters/results.tex", "as argued by \\cite{jones2019}", "", "must", "confirmed"),
+		mk("chapters/method.tex", "h = 1 - e^{-\\lambda k}.", "", "should", "confirmed"),
+		mk("chapters/results.tex", `\section{Conclusion}`, "", "should", "confirmed"),
 	}}
 	for i, f := range r.Findings {
 		f.N = i + 1
 	}
 	r.Claims = []*Claim{{Claim: "It is 42% faster", File: "main.tex", Status: "partly", Note: "λ & 28%", EvFile: "chapters/results.tex", EvLine: 9},
 		{Claim: "Saves energy", File: "main.tex", Status: "unsupported", Note: "Nothing measured."}, {Claim: "x", Status: "supported"}, {Claim: "y", Status: "unchecked"}}
+	r.Questions = []*Question{{Question: "Why λ = 0.1 & not 0.2?", Why: "tuning", Answered: "no", Answer: "Not stated."}, {Question: "Is it 42%?", Answered: "yes", File: "main.tex", Line: 5}}
+	r.References = []*Reference{{Key: "a", Status: "exists"}, {Key: "b", Status: "wrong-id"}, {Key: "c_d", Status: "not-found", Entry: "title: Lost & found 100%"}}
 	r.Priorities = []Priority{{r.Findings[0], "It is the headline."}}
 	dest := filepath.Join(t.TempDir(), "m.pdf")
-	b := compile(t.Context(), src, markAll(src, r, true), nil, dest)
+	again := mk("chapters/results.tex", "latency and energy consumption", "", "should", "confirmed")
+	again.Lead = r.Findings[0]
+	r.Merged = []*Finding{again}
+	marked := markAll(src, r, true)
+	for _, f := range r.Findings {
+		if f.InText() && !strings.Contains(marked[f.File], fmt.Sprintf(`\PRtag{PR%s}{%d}`, f.Severity, f.N)) {
+			t.Errorf("note %d has no number in the text", f.N)
+		}
+	}
+	for _, want := range []string{`\caption[{Median latency for four workloads.}]{Median latency for four workloads.\protect\PRtag{PRmust}{6}\protect\textsuperscript{,\,}\protect\PRtag{PRmust}{3}}`, `\section[{Conclusion}]{Conclusion\protect\PRtag{PRshould}{10}}`,
+		`The hit ratio is\PRtag{PRshould}{9}`, `latency and energy consumption}\PRtag{PRmust}{1}`, `\PRtag{PRshould}{7}\textsuperscript{,\,}\PRtag{PRmust}{8}`} {
+		if !strings.Contains(marked["chapters/results.tex"]+marked["chapters/method.tex"], want) {
+			t.Errorf("missing %s in\n%s", want, marked["chapters/results.tex"])
+		}
+	}
+	b := compile(t.Context(), src, marked, nil, dest)
 	if !b.PDF || len(b.Errors) > 0 {
 		t.Fatalf("%+v", b)
 	}
 	if keep := os.Getenv("KEEP_PDF"); keep != "" {
 		data, _ := os.ReadFile(dest)
 		os.WriteFile(keep, data, 0o644)
+	}
+}
+
+func TestRawDataIsSummarisedExactly(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(from, "runs.csv"), []byte("system,load,ms\nlru,vision,120\nlru,vision,122\nada,vision,78\nada,text,60\n"), 0o600)
+	os.WriteFile(filepath.Join(from, "train.py"), []byte("seed = 1\n"), 0o600)
+	os.WriteFile(filepath.Join(from, ".env"), []byte("KEY=1"), 0o600)
+	os.WriteFile(filepath.Join(from, "api_token.txt"), []byte("1"), 0o600)
+	inv, tables, code, err := gather(from, to)
+	if err != nil || tables != 1 || code != 1 {
+		t.Fatal(tables, code, err)
+	}
+	for _, want := range []string{"4 rows", "ms: n=4 mean=95", "lru: 2 rows; ms n=2 mean=121 median=121 min=120 max=122 sd=1.41421", "lru / vision: 2 rows", "ada / text: 1 rows"} {
+		if !strings.Contains(inv, want) {
+			t.Errorf("missing %q in\n%s", want, inv)
+		}
+	}
+	for _, name := range []string{".env", "api_token.txt"} {
+		if _, err := os.Stat(filepath.Join(to, name)); err == nil || strings.Contains(inv, name) {
+			t.Errorf("%s must not be copied", name)
+		}
+	}
+}
+
+func TestTheRightCitationIsMarked(t *testing.T) {
+	text := "Ours follows \\cite{x} closely in design and scope. Earlier work showed the opposite of this~\\cite{x}. End.\n"
+	s := &Source{Order: []string{"a.tex"}, Clean: map[string]string{"a.tex": text}, Text: map[string]string{"a.tex": text}, Preamble: map[string]bool{}}
+	r := &reviewer{src: s, st: &Status{}}
+	u := s.uses()["x"][1]
+	r.cite(u.file, u.a, u.b, "t", "p", "s", "must", "confirmed", "")
+	if kept, _ := r.ground(); len(kept) != 1 || text[kept[0].A:kept[0].B] != "Earlier work showed the opposite of this~\\cite{x}" {
+		t.Errorf("%+v", kept)
+	}
+}
+
+func TestCitingSentences(t *testing.T) {
+	s := &Source{Order: []string{"a.tex"}, Clean: map[string]string{"a.tex": "First one here. Caching halves latency on every tested device \\citep[p.~2]{x, y}. Next.\n\nOther \\cite{x}."}}
+	u := s.uses()
+	if len(u["x"]) != 2 || len(u["y"]) != 1 || !strings.HasPrefix(u["y"][0].sentence, "Caching halves latency") || strings.Contains(u["y"][0].sentence, "Next") {
+		t.Errorf("%+v", u)
+	}
+}
+
+func TestRepeatedIssuesBecomeOneNote(t *testing.T) {
+	fs := []*Finding{{File: "a", Line: 1, Severity: "should", Problem: "P."}, {File: "b", Line: 9, Severity: "must"}, {File: "c", Line: 3, Severity: "should"}}
+	gone := foldGroups(fs, [][]int{{0, 1, 7}, {1, 2}, {-1}})
+	if len(gone) != 1 || !gone[fs[1]] || fs[0].Severity != "must" || fs[0].Problem != "P. The same issue shows at b:9." {
+		t.Errorf("%v %+v", gone, fs[0])
 	}
 }

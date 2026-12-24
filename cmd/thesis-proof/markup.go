@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // Environments in which ordinary running text appears.
@@ -228,7 +229,7 @@ const markupPreamble = `
   \begin{minipage}[t]{0.81\linewidth}\footnotesize\sffamily\raggedright{\bfseries #3}\par #4\par{\scriptsize\color{PRcould}#5\par}\end{minipage}\par}
 \newcommand{\PRdel}[1]{\leavevmode{\color{PRmust}\sout{#1}}}
 \newcommand{\PRins}[1]{\leavevmode{\color{PRnew}#1}}
-\newcommand{\PRtag}[2]{\label{PR:#2}\textsuperscript{\normalfont\sffamily\bfseries\color{#1}\PRlink{PRd:#2}{#2}}}
+\newcommand{\PRtag}[2]{\textsuperscript{\normalfont\sffamily\bfseries\color{#1}\PRlink{PRd:#2}{#2}}}
 \newcommand{\PRrule}[2]{\par\noindent{\color{#1}\vrule width 1.4pt}\hspace{7pt}%
   \parbox{\dimexpr\linewidth-9pt\relax}{\normalfont\footnotesize\sffamily\raggedright #2}\par}
 \newcommand{\PRnote}[3]{\par\nobreak\vskip 2pt\PRrule{#1}{{\bfseries\color{#1}\PRlink{PRd:#2}{#2}}\enspace #3}\vskip 4pt}
@@ -257,7 +258,7 @@ func diffWords(old, new string) (pre, del, ins, post string) {
 }
 
 var (
-	rePlainCmd = regexp.MustCompile(`\\(?:emph|text\w*|mathrm|mathbf|mathit|mbox|underline)\s*\{([^{}]*)\}`)
+	rePlainCmd = regexp.MustCompile(`\\(?:chapter|(?:sub)*section|(?:sub)?paragraph|caption|emph|text\w*|mathrm|mathbf|mathit|mbox|underline)\*?\s*\{([^{}]*)\}`)
 	rePlainRef = regexp.MustCompile(`~?\\(?:\w*ref|\w*cite\w*)\*?(?:\[[^\]]*\])*\{([^{}]*)\}`)
 	rePlainEsc = regexp.MustCompile(`\\([%&#_$])`)
 )
@@ -291,11 +292,118 @@ type insert struct {
 	s              string
 }
 
+var (
+	reHolder   = regexp.MustCompile(`\\(caption|chapter|(?:sub)*section|(?:sub)?paragraph)(\*?)\s*`)
+	reOwnLabel = regexp.MustCompile(`\\label\s*\{[^{}]*\}`)
+)
+
+// place is a caption or heading that can show a note's number.
+type place struct {
+	open, close int // its braces
+	short       int // where to add a short form without the number, for the contents pages; -1 if not needed
+	heading     bool
+}
+
+// group returns the position of the bracket that closes the one at i.
+func group(s string, i int, open, shut byte) int {
+	depth, braces := 0, 0
+	for j := i; j < len(s); j++ {
+		switch {
+		case s[j] == '\\':
+			j++
+		case s[j] == open && (open == '{' || braces == 0):
+			depth++
+		case s[j] == shut && (open == '{' || braces == 0):
+			if depth--; depth == 0 {
+				return j
+			}
+		case s[j] == '{':
+			braces++
+		case s[j] == '}':
+			braces--
+		}
+	}
+	return -1
+}
+
+// holder finds the caption or heading around a position, or the caption of the table or figure around it.
+func holder(clean string, pos int) (place, bool) {
+	from, to := -1, -1
+	for _, m := range reFloat.FindAllStringSubmatchIndex(clean, -1) {
+		if end := strings.Index(clean[m[0]:], `\end{`+clean[m[2]:m[3]]+`}`); end >= 0 && m[0] <= pos && pos < m[0]+end {
+			from, to = m[0], m[0]+end
+		}
+	}
+	for _, m := range reHolder.FindAllStringSubmatchIndex(clean, -1) {
+		i, short := m[1], m[1]
+		if m[4] != m[5] {
+			short = -1
+		}
+		if i < len(clean) && clean[i] == '[' {
+			if i = group(clean, i, '[', ']'); i < 0 {
+				continue
+			}
+			for i++; i < len(clean) && (clean[i] == ' ' || clean[i] == '\n'); i++ {
+			}
+			short = -1
+		}
+		if i >= len(clean) || clean[i] != '{' {
+			continue
+		}
+		end := group(clean, i, '{', '}')
+		if end < 0 {
+			continue
+		}
+		caption := clean[m[2]:m[3]] == "caption"
+		if (m[0] <= pos && pos <= end) || (caption && m[0] >= from && end <= to) {
+			return place{i, end, short, !caption}, true
+		}
+	}
+	return place{}, false
+}
+
+// near finds the closest safe place for a number when the quoted text cannot be coloured: right after it,
+// or for a displayed formula at the end of the words before it. It returns -1 if the paragraph has none.
+func near(clean string, inline []bool, fixed [][2]int, f *Finding) int {
+	ok := func(i int) bool {
+		if i <= 0 || i >= len(clean) || !inline[i] {
+			return false
+		}
+		if i != f.B && (!inline[i-1] || unicode.IsSpace(rune(clean[i-1])) || !unicode.IsSpace(rune(clean[i])) && !strings.ContainsRune(".,;:)", rune(clean[i]))) {
+			return false
+		}
+		for _, x := range fixed {
+			if i > x[0] && i < x[1] {
+				return false
+			}
+		}
+		return true
+	}
+	for i := f.B; i < len(clean) && i < f.B+80 && !strings.HasPrefix(clean[i:], "\n\n") && !strings.HasPrefix(clean[i:], `\end`) && !strings.HasPrefix(clean[i:], `\]`) && !strings.HasPrefix(clean[i:], "$$"); i++ {
+		if ok(i) {
+			return i
+		}
+	}
+	for i := f.A; i > 0 && i > f.A-600 && !strings.HasPrefix(clean[i:], "\n\n"); i-- {
+		if ok(i) {
+			return i
+		}
+	}
+	return -1
+}
+
 // markFile writes the markup for one file. With inline=false only notes are added.
 func markFile(clean, orig string, fs []*Finding, figs []*Figure, inlineOK bool) string {
 	inline, block := scan(clean)
 	var ins []insert
 	var taken [][2]int
+	var fixed [][2]int
+	for _, f := range fs {
+		if f.Applied {
+			fixed = append(fixed, [2]int{f.A, f.B})
+		}
+	}
+	named, held := map[int]bool{}, map[int]bool{}
 	free := func(a, b int) bool {
 		for _, t := range taken {
 			if a < t[1] && b > t[0] {
@@ -346,17 +454,45 @@ func markFile(clean, orig string, fs []*Finding, figs []*Figure, inlineOK bool) 
 		if !f.InText() {
 			continue
 		}
+		// Every note's number must be visible at the place it is about.
+		tag := func(pos, rank int, robust bool) {
+			s := fmt.Sprintf(`\PRtag{%s}{%d}`, "PR"+f.Severity, f.N)
+			if robust {
+				s = `\protect` + s
+			}
+			if held[pos] && robust {
+				s = `\protect\textsuperscript{,\,}` + s
+			} else if held[pos] {
+				s = `\textsuperscript{,\,}` + s
+			}
+			held[pos] = true
+			ins = append(ins, insert{pos, rank, 0, s})
+		}
 		color := "PR" + f.Severity
 		note := esc(f.Title)
 		switch {
 		case can:
-			ins = append(ins, insert{f.A, 3, 0, `\leavevmode{\color{` + color + `}`}, insert{f.B, 0, 0, fmt.Sprintf(`}\PRtag{%s}{%d}`, color, f.N)})
+			ins = append(ins, insert{f.A, 3, 0, `\leavevmode{\color{` + color + `}`}, insert{f.B, 0, 0, "}"})
+			tag(f.B, 1, false)
 			taken = append(taken, [2]int{f.A, f.B})
-		case inlineOK && inline[f.B] && !reBlocky.MatchString(src) && free(f.B-1, f.B+1):
-			ins = append(ins, insert{f.B, 1, 0, fmt.Sprintf(`\PRtag{%s}{%d}`, color, f.N)})
 		default:
-			// Captions, headings and tables cannot carry a number, so say what the note is about.
-			note = "{\\itshape " + esc(clip(plain(f.Quote), 60)) + "}: " + note
+			// Captions and headings carry the number at their end, and a table or figure in its caption.
+			h, ok := holder(clean, f.A)
+			placed := false
+			if ok && inlineOK {
+				if h.short >= 0 && !named[h.short] {
+					named[h.short] = true
+					ins = append(ins, insert{h.short, 0, 0, "[{" + reOwnLabel.ReplaceAllString(orig[h.open+1:h.close], "") + "}]"})
+				}
+				tag(h.close, 1, true)
+				placed = h.heading
+			} else if at := near(clean, inline, fixed, f); inlineOK && at >= 0 {
+				tag(at, 1, false)
+				placed = true
+			}
+			if !placed { // a table or figure may float away from its note, so say what the note is about
+				note = "{\\itshape " + esc(clip(strings.TrimRight(plain(f.Quote), ` .:;,\`), 60)) + "}: " + note
+			}
 		}
 		if at := noteAt(f.B); at >= 0 {
 			ins = append(ins, insert{at, 2, 0, fmt.Sprintf("\n\\PRnote{%s}{%d}{%s}\n", color, f.N, note)})
@@ -400,6 +536,10 @@ func frontPage(r *Result) string {
 		}
 		b.WriteString(" The map is at the back.\\par}\n")
 	}
+	if len(r.References) > 0 {
+		ok, wrong, unknown := refCounts(r.References)
+		fmt.Fprintf(&b, "\\vskip 16pt{\\bfseries References}\\par\\vskip 4pt{\\small {\\color{PRok}\\bfseries %d} found, {\\color{PRmust}\\bfseries %d} with a problem, %d could not be found. Details are at the back.\\par}\n", ok, wrong, unknown)
+	}
 	if len(r.Priorities) > 0 {
 		b.WriteString("\\vskip 16pt{\\bfseries Start here}\\par\n")
 		for _, p := range r.Priorities {
@@ -442,6 +582,33 @@ func backPages(r *Result, src *Source) string {
 		}
 		b.WriteString("\\clearpage\n")
 	}
+	if len(r.Questions) > 0 {
+		b.WriteString("{\\Large\\bfseries Questions to prepare for}\\par\\vskip 4pt{\\small What an examiner is likely to ask, hardest first, and what your thesis already says.\\par}\\vskip 6pt\n")
+		look := map[string][2]string{"yes": {"PRok", "Answered"}, "partly": {"PRshould", "Partly"}, "no": {"PRmust", "Open"}}
+		for _, q := range r.Questions {
+			at := "Tests: " + strings.TrimRight(q.Why, ". ") + "."
+			if q.File != "" {
+				at += fmt.Sprintf(" Reread %s, line %d.", q.File, q.Line)
+			}
+			l := look[q.Answered]
+			fmt.Fprintf(&b, "\\PRclaim{%s}{%s}{%s}{%s}{%s}\n", l[0], l[1], esc(plain(q.Question)), esc(plain(q.Answer)), esc(plain(at)))
+		}
+		b.WriteString("\\clearpage\n")
+	}
+	started := false
+	for _, x := range r.References {
+		if x.Status != "not-found" && x.Status != "unchecked" {
+			continue
+		}
+		if !started {
+			b.WriteString("{\\Large\\bfseries Sources that could not be found}\\par\\vskip 4pt{\\small Neither public registries nor a web search turned these up. That is common for theses, reports and older books, so check them yourself.\\par}\\vskip 8pt\n")
+			started = true
+		}
+		fmt.Fprintf(&b, "{\\footnotesize\\hangindent=12pt\\hangafter=1 {\\bfseries %s}\\enspace %s\\par}\\vskip 4pt\n", esc(x.Key), esc(plain(x.Entry)))
+	}
+	if started {
+		b.WriteString("\\clearpage\n")
+	}
 	b.WriteString("{\\Large\\bfseries Notes in detail}\\par\n")
 	section := func(head, intro string, keep func(*Finding) bool) {
 		started := false
@@ -452,7 +619,7 @@ func backPages(r *Result, src *Source) string {
 					continue
 				}
 				if !started && head != "" {
-					fmt.Fprintf(&b, "\\vskip 22pt{\\large\\bfseries %s}\\par\\vskip 3pt{\\small %s\\par}\n", head, intro)
+					fmt.Fprintf(&b, "\\par\\ifdim\\dimexpr\\pagegoal-\\pagetotal\\relax<110pt\\clearpage\\fi\\vskip 22pt{\\large\\bfseries %s}\\par\\nobreak\\vskip 3pt{\\small %s\\par}\n", head, intro)
 				}
 				started = true
 				if !fileShown {
@@ -503,6 +670,17 @@ func markAll(src *Source, r *Result, inlineOK bool) map[string]string {
 			if f.File == name {
 				fs = append(fs, f)
 			}
+		}
+		// A repeat of an issue keeps its mark, under the number of the note that explains it.
+		for _, f := range r.Merged {
+			l := f.Lead
+			if l == nil || f.File != name || (l.File == name && l.A < f.B+300 && f.A < l.B+300) {
+				continue
+			}
+			again := *f
+			again.N, again.Severity, again.Verdict = l.N, l.Severity, l.Verdict
+			again.Title = "Same issue: " + l.Title
+			fs = append(fs, &again)
 		}
 		var gs []*Figure
 		for _, g := range r.Figures {

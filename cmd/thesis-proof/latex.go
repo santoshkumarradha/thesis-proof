@@ -276,7 +276,7 @@ func writeOutputs(ctx context.Context, src *Source, r *Result, fixed map[string]
 
 func writeReport(src *Source, r *Result, out string) error {
 	j, _ := json.MarshalIndent(M{"findings": r.Findings, "rejected": r.Refuted, "merged": r.Merged, "not_in_source": r.Ungrounded,
-		"start_here": r.Priorities, "claims": r.Claims, "figures": r.Figures, "incomplete": r.Failures, "warnings": r.Warnings}, "", "  ")
+		"start_here": r.Priorities, "claims": r.Claims, "questions": r.Questions, "references": r.References, "figures": r.Figures, "incomplete": r.Failures, "warnings": r.Warnings}, "", "  ")
 	if err := os.WriteFile(filepath.Join(out, "findings.json"), j, 0o644); err != nil {
 		return err
 	}
@@ -309,6 +309,25 @@ func report(src *Source, r *Result) string {
 			fmt.Fprintf(&b, "| %s (%s:%d) | %s | %s | %s |\n", cell(c.Claim), c.File, c.Line, c.Status, ev, cell(c.Note))
 		}
 	}
+	if len(r.Questions) > 0 {
+		b.WriteString("\n## Questions to prepare for\n")
+		for i, q := range r.Questions {
+			at := ""
+			if q.File != "" {
+				at = fmt.Sprintf(" Reread %s:%d.", q.File, q.Line)
+			}
+			fmt.Fprintf(&b, "\n%d. **%s**  \n   Tests: %s  \n   Answered in the thesis: %s. %s%s\n", i+1, q.Question, q.Why, q.Answered, q.Answer, at)
+		}
+	}
+	if len(r.References) > 0 {
+		ok, wrong, unknown := refCounts(r.References)
+		fmt.Fprintf(&b, "\n## References\n\n%d found, %d with a problem, %d that could not be found.\n\n", ok, wrong, unknown)
+		for _, x := range r.References {
+			if x.Status != "exists" {
+				fmt.Fprintf(&b, "- `%s` %s: %s %s\n", x.Key, x.Status, x.Note, x.Entry)
+			}
+		}
+	}
 	b.WriteString("\n## Notes\n")
 	for _, f := range r.Findings {
 		if f.Applied {
@@ -331,7 +350,14 @@ func report(src *Source, r *Result) string {
 	}
 	bullets("Folded into another note about the same issue", brief(r.Merged))
 	bullets("Dropped because the quoted text is not in your thesis", brief(r.Ungrounded))
-	b.WriteString("\n## Not checked\n\n- Whether cited sources exist or support the claims made about them\n- Your raw data and code. Tables, plots and proofs were checked only against the text\n")
+	b.WriteString("\n## Not checked\n\n")
+	if len(r.References) == 0 {
+		b.WriteString("- Whether cited sources exist. You chose --offline\n")
+	}
+	b.WriteString("- Cited sources behind a paywall, beyond their abstracts\n")
+	if !r.Data {
+		b.WriteString("- Your raw data and code. Add them with --data to check the thesis against them\n")
+	}
 	fmt.Fprintf(&b, "\n_%d Claude Code jobs, about $%.2f. %d repeated findings merged, %d dropped because their quote was not in the source._\n", r.Jobs, r.Cost, len(r.Merged), len(r.Ungrounded))
 	return b.String()
 }

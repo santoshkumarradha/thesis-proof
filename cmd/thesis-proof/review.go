@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Finding struct {
@@ -22,14 +24,15 @@ type Finding struct {
 	Severity    string `json:"severity"`
 	Confidence  string `json:"confidence"`
 
-	Pass    string `json:"pass,omitempty"`
-	Verdict string `json:"verdict,omitempty"` // confirmed, uncertain, refuted, or empty when unchecked
-	Reason  string `json:"reason,omitempty"`
-	Applied bool   `json:"applied"`
-	N       int    `json:"number,omitempty"`
-	A       int    `json:"-"`
-	B       int    `json:"-"`
-	Unique  bool   `json:"-"`
+	Pass    string   `json:"pass,omitempty"`
+	Verdict string   `json:"verdict,omitempty"` // confirmed, uncertain, refuted, or empty when unchecked
+	Reason  string   `json:"reason,omitempty"`
+	Applied bool     `json:"applied"`
+	N       int      `json:"number,omitempty"`
+	Lead    *Finding `json:"-"` // the note that this one repeats elsewhere in the thesis
+	A       int      `json:"-"`
+	B       int      `json:"-"`
+	Unique  bool     `json:"-"`
 }
 
 // InText says whether the finding earns a mark in the text. Doubtful and minor points stay at the back.
@@ -48,6 +51,9 @@ type Result struct {
 	Figures    []*Figure
 	Claims     []*Claim
 	Priorities []Priority
+	Questions  []*Question
+	References []*Reference
+	Data       bool // raw data was supplied
 	Failures   []string
 	Warnings   []string
 	Ungrounded []*Finding // quote not found in the source
@@ -175,6 +181,8 @@ type reviewer struct {
 	st  *Status
 	mu  sync.Mutex
 	raw []*Finding
+
+	hasData bool
 }
 
 func (r *reviewer) run(ctx context.Context, stage, name string, p pass, body string, whole bool) {
@@ -208,6 +216,9 @@ func (r *reviewer) ground() (kept, dropped []*Finding) {
 			f.File = r.src.resolve(f.File)
 		}
 		a, b, unique, ok := r.src.locate(f.File, f.Quote, f.Line)
+		if f.B > 0 { // already placed by code; the same citation can occur twice on one line
+			a, b, unique, ok = f.A, f.B, true, true
+		}
 		if !ok || r.src.Preamble[f.File] {
 			dropped = append(dropped, f)
 			continue
@@ -290,6 +301,9 @@ Then try hard to refute each group by checking the whole thesis, including other
 - "uncertain": a matter of taste, or it cannot be settled from the thesis.
 Set severity yourself: "must", "should" or "could". Use "must" only if the text is wrong under every reasonable reading. Look first for an innocent explanation, such as rounding, averaging, resampling, a definition elsewhere or a field convention; if one exists, the point is at most "should" and the reason must name it.
 `)
+	if r.hasData {
+		b.WriteString("The author's raw data and code are in the folder data. For points marked raw data or code, open the files named there and check for yourself; data/INVENTORY.txt lists exact statistics.\n")
+	}
 	for i, f := range fs {
 		fmt.Fprintf(&b, "\n[%d] %s line %d (%s, %s)\n    quote: %s\n    title: %s\n    problem: %s\n    suggestion: %s\n", i, f.File, f.Line, f.Pass, f.Severity, f.Quote, f.Title, f.Problem, f.Suggestion)
 	}
@@ -325,6 +339,76 @@ Set severity yourself: "must", "should" or "could". Use "must" only if the text 
 	}
 	r.st.step(stageCheck, ok)
 	return merged
+}
+
+// unify folds together notes in different places that are about one underlying issue, and says where else it shows.
+func (r *reviewer) unify(ctx context.Context, res *Result) {
+	var pick []*Finding
+	for _, f := range res.Findings {
+		if !f.Applied && f.Verdict == "confirmed" && f.Pass != "lint" {
+			pick = append(pick, f)
+		}
+	}
+	if len(pick) < 2 {
+		r.st.step(stageCheck, true)
+		return
+	}
+	var b strings.Builder
+	b.WriteString(`These verified notes on one thesis were written chapter by chapter, so some repeat each other. Group the ids that one single change of mind or one single correction by the author would settle, even if they sit in different chapters.
+Notes on the same topic that need different corrections are not the same issue: leave them apart. List first the id placed where the text itself is wrong and has to change, not the place that shows the right version. Return only groups of two or more.
+`)
+	for i, f := range pick {
+		fmt.Fprintf(&b, "\n[%d] %s line %d, %s: %s %s\n", i, f.File, f.Line, f.Severity, f.Title+".", clip(f.Problem, 330))
+	}
+	var out struct {
+		Groups [][]int `json:"groups"`
+	}
+	ok := r.c.ask(ctx, "find repeats", b.String(), false, obj(M{"groups": list(list(M{"type": "integer"}))}), &out)
+	r.st.step(stageCheck, ok)
+	if !ok {
+		return
+	}
+	gone := foldGroups(pick, out.Groups)
+	var keep []*Finding
+	for _, f := range res.Findings {
+		if gone[f] {
+			res.Merged = append(res.Merged, f)
+		} else {
+			keep = append(keep, f)
+		}
+	}
+	res.Findings = keep
+}
+
+func foldGroups(pick []*Finding, groups [][]int) map[*Finding]bool {
+	gone, used := map[*Finding]bool{}, map[int]bool{}
+	rank := map[string]int{"must": 2, "should": 1}
+	for _, g := range groups {
+		var lead *Finding
+		var also []string
+		for _, id := range g {
+			if id < 0 || id >= len(pick) || used[id] {
+				continue
+			}
+			used[id] = true
+			f := pick[id]
+			if lead == nil {
+				lead = f
+				continue
+			}
+			gone[f], f.Lead = true, lead
+			if rank[f.Severity] > rank[lead.Severity] {
+				lead.Severity = f.Severity
+			}
+			if at := fmt.Sprintf("%s:%d", f.File, f.Line); f.File != lead.File || f.Line != lead.Line {
+				also = append(also, at)
+			}
+		}
+		if len(also) > 0 {
+			lead.Problem += " The same issue shows at " + strings.Join(also, ", ") + "."
+		}
+	}
+	return gone
 }
 
 // prioritise picks the few findings that matter most. It may only choose from verified findings.
@@ -410,9 +494,20 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 	}
 	var claimMap []*Claim
 	spawn(func() { claimMap = r.evidence(ctx, parts) })
+	if o.Data != "" {
+		spawn(func() { r.rawData(ctx, o.Data) })
+	}
+	var refs []*Reference
+	if !o.Offline {
+		spawn(func() {
+			refs = r.references(ctx, &library{client: &http.Client{Timeout: 30 * time.Second}, doi: doiURL, search: searchURL, gap: 1100 * time.Millisecond})
+		})
+	}
+	figCtx, stopFigures := context.WithCancel(ctx)
+	defer stopFigures()
 	figs := make(chan []*Figure, 1)
 	if o.Figures > 0 {
-		go func() { figs <- r.figures(ctx, o.Figures) }()
+		go func() { figs <- r.figures(figCtx, o.Figures) }()
 	} else {
 		figs <- nil
 	}
@@ -421,6 +516,12 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		return nil, err
 	}
 
+	r.sweep(ctx)
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+
+	res.References, res.Data = refs, r.hasData
 	res.Claims, res.Warnings = claimMap, src.Warnings
 	all, dropped := r.ground()
 	res.Ungrounded = dropped
@@ -436,7 +537,7 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		switch {
 		case plainText(inline[f.File], f.A, f.B) && safeFix(f, src.Text[f.File][f.A:f.B]):
 			fixes = append(fixes, f)
-		case f.Pass == "lint":
+		case f.Pass == "lint" || f.Pass == "references":
 			if f.Verdict == "" {
 				f.Verdict = "confirmed" // established by code, not by a model
 			}
@@ -445,7 +546,7 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		}
 	}
 	fb, cb := batches(fixes, 25), batches(claims, 14)
-	st.expect(stageCheck, len(fb)+len(cb))
+	st.expect(stageCheck, len(fb)+len(cb)+1) // one more to find repeats
 	var check sync.WaitGroup
 	var mu sync.Mutex
 	merged := map[*Finding]bool{}
@@ -482,6 +583,7 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 			res.Findings = append(res.Findings, f)
 		}
 	}
+	r.unify(ctx, res)
 	order := map[string]int{}
 	for i, n := range src.Order {
 		order[n] = i
@@ -510,8 +612,16 @@ func proofread(ctx context.Context, src *Source, o Options, out string, st *Stat
 		st.step(stageBuild, b.PDF)
 		corrected <- b
 	}()
+	asked := make(chan []*Question, 1)
+	go func() { asked <- r.questions(ctx, res.Findings) }()
 	res.Priorities = r.prioritise(ctx, res.Findings)
+	res.Questions = <-asked
+	// Figures are extras, so a slow one does not hold up a finished review.
+	late := time.AfterFunc(2*time.Minute, stopFigures)
 	res.Figures = <-figs
+	if !late.Stop() && ctx.Err() == nil {
+		c.fail("figures", "one or more suggested figures took too long and were left out")
+	}
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}

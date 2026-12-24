@@ -2,7 +2,10 @@ module github.com/santoshkumarradha/thesis-proof
 
 go 1.24.2
 
-require github.com/Agent-Field/agentfield/sdk/go v0.1.147
+require (
+	github.com/Agent-Field/agentfield/sdk/go v0.1.147
+	golang.org/x/text v0.21.0
+)
 
 require (
 	github.com/gorilla/websocket v1.5.3 // indirect
