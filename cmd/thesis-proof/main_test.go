@@ -230,16 +230,19 @@ J\"org M\"uller. \newblock Towards {Deep} learning models. \newblock \emph{X}, 2
 \bibitem{swapped} A. Smith. \newblock Caching at the edge, 2020. doi: 10.1000/other.
 \bibitem{gone} A. Smith. \newblock Quantum caching for beginners, 2020. doi: 10.1000/none.
 \bibitem{authors} Z. Nobody. \newblock Towards deep learning models. arXiv:1706.06083
+\bibitem{renamed} J. Muller and K. Weiss. \newblock Quite another first title for it. arXiv:1706.06084
 \bibitem{book} Knuth. \newblock The art of something obscure, Press, 1968.
 \bibitem{down} Someone. \newblock Anything at all about a broken registry. doi: 10.1000/down.
 \end{thebibliography}`, bib)
-	if len(bib) != 6 || !strings.Contains(bib["good"], "Jorg Muller. Towards Deep learning models.") {
+	if len(bib) != 7 || !strings.Contains(bib["good"], "Jorg Muller. Towards Deep learning models.") {
 		t.Fatalf("%q", bib)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		switch {
 		case strings.Contains(q.URL.Path, "1706.06083"):
 			fmt.Fprint(w, `{"title":"Towards Deep Learning Models","author":[{"family":"Müller"}]}`)
+		case strings.Contains(q.URL.Path, "1706.06084"):
+			fmt.Fprint(w, `{"title":"Towards Deep Learning Models","author":[{"family":"Müller"},{"family":"Weiss"},{"family":"Adler"}]}`)
 		case strings.HasSuffix(q.URL.Path, "/other"):
 			fmt.Fprint(w, `{"title":"Migration patterns of arctic terns","author":[{"family":"Smith"}]}`)
 		case strings.HasSuffix(q.URL.Path, "/works"):
@@ -252,7 +255,7 @@ J\"org M\"uller. \newblock Towards {Deep} learning models. \newblock \emph{X}, 2
 	}))
 	defer srv.Close()
 	l := &library{client: srv.Client(), doi: srv.URL + "/", search: srv.URL + "/works", gap: time.Millisecond}
-	for key, want := range map[string]string{"good": "exists", "swapped": "wrong-id", "gone": "no-such-id", "authors": "differs", "book": "not-found", "down": "not-found"} {
+	for key, want := range map[string]string{"good": "exists", "swapped": "wrong-id", "gone": "no-such-id", "authors": "differs", "renamed": "exists", "book": "not-found", "down": "not-found"} {
 		x := &Reference{Key: key, Entry: bib[key]}
 		l.check(t.Context(), x)
 		if x.Status != want {
@@ -387,9 +390,9 @@ func TestTheRightCitationIsMarked(t *testing.T) {
 }
 
 func TestCitingSentences(t *testing.T) {
-	s := &Source{Order: []string{"a.tex"}, Clean: map[string]string{"a.tex": "First one here. Caching halves latency on every tested device \\citep[p.~2]{x, y}. Next.\n\nOther \\cite{x}."}}
+	s := &Source{Order: []string{"a.tex"}, Clean: map[string]string{"a.tex": "First one here. Caching halves latency on every tested device \\citep[p.~2]{x, y}. Next.\n\n\\begin{itemize}\\item Other \\cite{x}."}}
 	u := s.uses()
-	if len(u["x"]) != 2 || len(u["y"]) != 1 || !strings.HasPrefix(u["y"][0].sentence, "Caching halves latency") || strings.Contains(u["y"][0].sentence, "Next") {
+	if len(u["x"]) != 2 || len(u["y"]) != 1 || !strings.HasPrefix(u["y"][0].sentence, "Caching halves latency") || strings.Contains(u["y"][0].sentence, "Next") || !strings.HasPrefix(u["x"][1].sentence, "Other") {
 		t.Errorf("%+v", u)
 	}
 }

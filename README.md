@@ -35,6 +35,8 @@ cd thesis-proof
 
 That is all. It uses the Claude Code you are already signed in to, so there is no token to create or copy into Docker. The first run also sets up LaTeX inside Docker, which takes a few minutes.
 
+A real 118-page thesis with 169 references took 14 minutes and about $32 of Claude usage at API prices. Use `--max-usd` to set a limit.
+
 To try it on the example first:
 
 ```bash
